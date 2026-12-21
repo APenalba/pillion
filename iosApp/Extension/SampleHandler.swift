@@ -44,7 +44,9 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var ignoredAckLogCount = 0
 
     // Reusable low-RAM imaging objects owned solely by the sender thread.
-    private let downscaler = FrameDownscaler(highQualityResampling: true)
+    // Benchmarked on macOS/iOS: Lanczos3 (`highQualityResampling: false`) is ~15-20% faster with
+    // slightly smaller JPEG bytes and equal/higher road-label text-SSIM than Lanczos5.
+    private let downscaler = FrameDownscaler(highQualityResampling: false)
     private let encoder = CompactJPEGEncoder()
     private var workFrame = Frame420(width: 480, height: 240)
     private var lastSentFrame = Frame420(width: 480, height: 240)

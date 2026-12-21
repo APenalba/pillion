@@ -41,10 +41,11 @@ public final class FrameDownscaler {
         return UInt8(min(max(scaled, 0), 255))
     }
 
-    /// Use high-quality Lanczos5 resampling by default for sharp, shimmer-free road text.
+    /// Lanczos3 (`false`, default) is faster with less haloing and slightly smaller JPEGs on maps
+    /// than Lanczos5 (`true`), verified by `PillionBench`.
     public var highQualityResampling: Bool
 
-    public init(highQualityResampling: Bool = true) {
+    public init(highQualityResampling: Bool = false) {
         self.highQualityResampling = highQualityResampling
     }
 
