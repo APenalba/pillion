@@ -409,9 +409,18 @@ final class PillionCoreTests: XCTestCase {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let settings = BroadcastSettingsSnapshot(maxFps: 24, quality: 65, preset: .performance, layout: .fill, codec: .auto)
+        let settings = BroadcastSettingsSnapshot(
+            maxFps: 24, quality: 65, preset: .performance, layout: .fill, codec: .auto,
+            disconnectAlertEnabled: true, disconnectAlertSound: false
+        )
         settings.write(to: dir)
         XCTAssertEqual(BroadcastSettingsSnapshot.read(from: dir), settings)
+
+        // Backwards-compatible decoding of legacy settings JSON missing disconnectAlert* fields.
+        let legacyJson = #"{"maxFps":20,"quality":55,"preset":"balanced","layout":"fill","codec":"auto"}"#.data(using: .utf8)!
+        let decodedLegacy = try? JSONDecoder().decode(BroadcastSettingsSnapshot.self, from: legacyJson)
+        XCTAssertEqual(decodedLegacy?.disconnectAlertEnabled, true)
+        XCTAssertEqual(decodedLegacy?.disconnectAlertSound, true)
 
         let stats = BroadcastStatsSnapshot(
             ts: 1234.5, phase: .streaming, fps: 14.2, kbPerFrame: 4.8, linkKBps: 68.1,
@@ -419,6 +428,65 @@ final class PillionCoreTests: XCTestCase {
         )
         stats.write(to: dir)
         XCTAssertEqual(BroadcastStatsSnapshot.read(from: dir), stats)
+    }
+
+    // MARK: - 7. Ride usability helpers (EAAccessory matcher, NavApp launcher, Disconnect alerts, Live Activity)
+
+    func testBikeAccessoryMatcherDetectsNaviLiteAndHandlesDisconnect() {
+        let unrelated = BikeAccessoryDescriptor(name: "Cardo Packtalk", protocolStrings: ["com.cardo.audio"], connectionID: 1)
+        let yamaha = BikeAccessoryDescriptor(name: "Yamaha MT-07", protocolStrings: ["com.garmin.navilite.data"], connectionID: 42)
+
+        XCTAssertEqual(BikeAccessoryMatcher.evaluate(accessories: [unrelated]), BikeAccessoryState(connected: false))
+        XCTAssertEqual(
+            BikeAccessoryMatcher.evaluate(accessories: [unrelated, yamaha]),
+            BikeAccessoryState(connected: true, accessoryName: "Yamaha MT-07", connectionID: 42)
+        )
+        XCTAssertEqual(BikeAccessoryMatcher.evaluate(accessories: []), BikeAccessoryState(connected: false))
+    }
+
+    func testNavAppDetectionRespectsInstalledSchemesAndFallback() {
+        let all = NavAppOption.detectAvailable { _ in true }
+        XCTAssertEqual(all, [.waze, .googleMaps, .appleMaps])
+
+        let onlyGoogle = NavAppOption.detectAvailable { $0.scheme == "comgooglemaps" }
+        XCTAssertEqual(onlyGoogle, [.googleMaps])
+
+        let none = NavAppOption.detectAvailable { _ in false }
+        XCTAssertEqual(none, [.appleMaps])
+    }
+
+    func testDisconnectAlertTrackerDeduplicatesAndResetsOnReconnect() {
+        var tracker = DisconnectAlertTracker()
+        // Never connected yet -> do not fire alert.
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false))
+
+        tracker.onHandshakeSucceeded()
+        // Intentional stop -> do not fire alert.
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: true))
+        // Disabled -> do not fire alert.
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: false, isIntentionalStop: false))
+        // Real drop while riding -> fires once.
+        XCTAssertTrue(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false))
+        // Retry loop second failure -> deduplicated.
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false))
+
+        // Reconnect succeeds -> re-arms for future drops.
+        tracker.onHandshakeSucceeded()
+        XCTAssertTrue(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false))
+    }
+
+    func testLiveActivityPresentationMapping() {
+        let streaming = LiveActivityPresentation.from(snapshot: BroadcastStatsSnapshot(
+            phase: .streaming, fps: 14.6, kbPerFrame: 5.2, codec: "Turbo"
+        ))
+        XCTAssertTrue(streaming.connected)
+        XCTAssertEqual(streaming.statusText, "Emitiendo")
+        XCTAssertEqual(streaming.kbPerFrame, 5)
+        XCTAssertEqual(streaming.fps, 14.6, accuracy: 0.01)
+
+        let reconnecting = LiveActivityPresentation.from(snapshot: BroadcastStatsSnapshot(phase: .reconnecting))
+        XCTAssertFalse(reconnecting.connected)
+        XCTAssertEqual(reconnecting.statusText, "Reconectando…")
     }
 
     // MARK: - Helpers

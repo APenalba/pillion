@@ -98,19 +98,38 @@ public struct BroadcastSettingsSnapshot: Codable, Equatable, Sendable {
     public var preset: StreamPreset
     public var layout: ScaleLayout
     public var codec: CodecPreference
+    public var disconnectAlertEnabled: Bool
+    public var disconnectAlertSound: Bool
 
     public init(
         maxFps: Int = 20,
         quality: Int = 55,
         preset: StreamPreset = .balanced,
         layout: ScaleLayout = .fill,
-        codec: CodecPreference = .auto
+        codec: CodecPreference = .auto,
+        disconnectAlertEnabled: Bool = true,
+        disconnectAlertSound: Bool = true
     ) {
         self.maxFps = min(max(maxFps, 1), 30)
         self.quality = min(max(quality, 10), 80)
         self.preset = preset
         self.layout = layout
         self.codec = codec
+        self.disconnectAlertEnabled = disconnectAlertEnabled
+        self.disconnectAlertSound = disconnectAlertSound
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawFps = try c.decodeIfPresent(Int.self, forKey: .maxFps) ?? 20
+        let rawQ = try c.decodeIfPresent(Int.self, forKey: .quality) ?? 55
+        self.maxFps = min(max(rawFps, 1), 30)
+        self.quality = min(max(rawQ, 10), 80)
+        self.preset = try c.decodeIfPresent(StreamPreset.self, forKey: .preset) ?? .balanced
+        self.layout = try c.decodeIfPresent(ScaleLayout.self, forKey: .layout) ?? .fill
+        self.codec = try c.decodeIfPresent(CodecPreference.self, forKey: .codec) ?? .auto
+        self.disconnectAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .disconnectAlertEnabled) ?? true
+        self.disconnectAlertSound = try c.decodeIfPresent(Bool.self, forKey: .disconnectAlertSound) ?? true
     }
 
     public static let fileName = "pillion-settings.json"

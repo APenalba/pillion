@@ -1,5 +1,6 @@
 package app.pillion.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,9 +22,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,11 +60,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pillion.core.AppInfo
 import app.pillion.core.CodecMode
-import app.pillion.core.DashDpi
-import app.pillion.core.DashMargins
-import app.pillion.core.DashMarginColor
 import app.pillion.core.DashApp
+import app.pillion.core.DashDpi
+import app.pillion.core.DashMarginColor
+import app.pillion.core.DashMargins
 import app.pillion.core.DashResolution
+import app.pillion.core.NavApp
 import app.pillion.core.ScaleLayoutMode
 import app.pillion.core.StreamPreset
 import app.pillion.core.ThemeMode
@@ -84,6 +89,13 @@ internal fun SettingsScreen(
     onScaleLayout: (ScaleLayoutMode) -> Unit = {},
     codecMode: CodecMode = CodecMode.Auto,
     onCodecMode: (CodecMode) -> Unit = {},
+    disconnectAlertEnabled: Boolean = true,
+    onDisconnectAlertEnabled: (Boolean) -> Unit = {},
+    disconnectAlertSound: Boolean = true,
+    onDisconnectAlertSound: (Boolean) -> Unit = {},
+    availableNavApps: List<NavApp> = emptyList(),
+    preferredNavApp: NavApp? = null,
+    onPreferredNavApp: (NavApp) -> Unit = {},
     appGroupStatus: String? = null,
     themeMode: ThemeMode,
     onThemeMode: (ThemeMode) -> Unit,
@@ -114,6 +126,8 @@ internal fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+
     Column(
         modifier = Modifier.fillMaxSize()
             .safeDrawingPadding()
@@ -127,16 +141,16 @@ internal fun SettingsScreen(
             IconButton(onClick = onBack) {
                 Icon(
                     Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
+                    contentDescription = "Volver",
                     tint = MaterialTheme.colorScheme.onSurface,
                 )
             }
             Spacer(Modifier.width(4.dp))
-            Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Ajustes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         }
 
         if (update != null) {
-            SectionHeader("Updates")
+            SectionHeader("Actualizaciones")
             SettingsGroup {
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -145,7 +159,7 @@ internal fun SettingsScreen(
                     Column(Modifier.weight(1f)) {
                         Text(update.version, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            "A new version is available",
+                            "Hay una nueva versión disponible",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -158,7 +172,7 @@ internal fun SettingsScreen(
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                         ),
                     ) {
-                        Text("Get", fontWeight = FontWeight.SemiBold)
+                        Text("Descargar", fontWeight = FontWeight.SemiBold)
                     }
                 }
                 if (update.notes.isNotBlank()) {
@@ -171,15 +185,220 @@ internal fun SettingsScreen(
                     )
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
         }
 
-        SectionHeader("Appearance")
+        if (iosTuningEnabled) {
+            SectionHeader("Rendimiento")
+            SettingsGroup {
+                StreamPreset.entries.forEachIndexed { idx, preset ->
+                    val selected = streamPreset == preset
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onStreamPreset(preset) }
+                            .padding(vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                preset.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                preset.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (selected) {
+                            Spacer(Modifier.width(8.dp))
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = "Seleccionado",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                    if (idx < StreamPreset.entries.lastIndex) GroupDivider()
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Pantalla y navegador")
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                    Text("Encuadre en el cuadro", style = MaterialTheme.typography.bodyLarge)
+                    Spacer(Modifier.height(8.dp))
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        val layouts = ScaleLayoutMode.entries
+                        layouts.forEachIndexed { idx, layout ->
+                            SegmentedButton(
+                                selected = scaleLayout == layout,
+                                onClick = { onScaleLayout(layout) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, layouts.size),
+                            ) { Text(layout.label, maxLines = 1) }
+                        }
+                    }
+                }
+                if (availableNavApps.isNotEmpty()) {
+                    GroupDivider()
+                    val activeNav = NavApp.resolvePreferred(preferredNavApp, availableNavApps)
+                    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                        Text("Navegador favorito", style = MaterialTheme.typography.bodyLarge)
+                        Spacer(Modifier.height(8.dp))
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            availableNavApps.forEachIndexed { idx, app ->
+                                SegmentedButton(
+                                    selected = activeNav == app,
+                                    onClick = { onPreferredNavApp(app) },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, availableNavApps.size),
+                                ) { Text(app.label, maxLines = 1) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Avisos en ruta")
+            SettingsGroup {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onDisconnectAlertEnabled(!disconnectAlertEnabled) }
+                        .padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Aviso si se desconecta la moto", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Envía una notificación si se corta el enlace iAP2 en ruta.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(checked = disconnectAlertEnabled, onCheckedChange = onDisconnectAlertEnabled)
+                }
+                if (disconnectAlertEnabled) {
+                    GroupDivider()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onDisconnectAlertSound(!disconnectAlertSound) }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Sonido y vibración", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Útil para oír el aviso en el intercomunicador.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = disconnectAlertSound, onCheckedChange = onDisconnectAlertSound)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+            SettingsGroup {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Avanzado", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Calidad $quality · Máx. $maxFps fps · ${codecMode.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        if (advancedExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (advancedExpanded) "Ocultar avanzado" else "Mostrar avanzado",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(Modifier.fillMaxWidth()) {
+                        GroupDivider()
+                        SettingSlider("Calidad de imagen", "$quality", quality.toFloat(), 10f, 80f) {
+                            onQuality(it.roundToInt())
+                        }
+                        GroupDivider()
+                        SettingSlider("FPS máximos", "$maxFps fps", maxFps.toFloat(), 5f, 30f, steps = 24) {
+                            onMaxFps(it.roundToInt())
+                        }
+                        GroupDivider()
+                        Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                            Text("Codificador JPEG", style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(6.dp))
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                val modes = CodecMode.entries
+                                modes.forEachIndexed { idx, mode ->
+                                    SegmentedButton(
+                                        selected = codecMode == mode,
+                                        onClick = { onCodecMode(mode) },
+                                        shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                                    ) { Text(mode.label, maxLines = 1) }
+                                }
+                            }
+                        }
+                        if (appGroupStatus != null) {
+                            GroupDivider()
+                            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                                Text("Enlace con la extensión (App Group)", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    appGroupStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Text(
+                "Los cambios se aplican al instante durante la emisión. Auto Turbo reduce ~60 % el tamaño manteniendo las calles nítidas y hace fallback automático si el cuadro lo rechaza.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
+            )
+            Spacer(Modifier.height(20.dp))
+        } else {
+            SectionHeader("Emisión")
+            SettingsGroup {
+                SettingSlider("Calidad de imagen", "$quality", quality.toFloat(), 10f, 80f) { onQuality(it.roundToInt()) }
+                GroupDivider()
+                SettingSlider("FPS máximos", "$maxFps fps", maxFps.toFloat(), 5f, 30f, steps = 24) { onMaxFps(it.roundToInt()) }
+            }
+            Text(
+                "Más calidad se ve más nítido pero consume más ancho de banda Bluetooth.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
+            )
+            Spacer(Modifier.height(20.dp))
+        }
+
+        SectionHeader("Apariencia")
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             val options = listOf(
-                ThemeMode.SYSTEM to "System",
-                ThemeMode.LIGHT to "Light",
-                ThemeMode.DARK to "Dark",
+                ThemeMode.SYSTEM to "Sistema",
+                ThemeMode.LIGHT to "Claro",
+                ThemeMode.DARK to "Oscuro",
             )
             options.forEachIndexed { index, (mode, label) ->
                 SegmentedButton(
@@ -192,23 +411,23 @@ internal fun SettingsScreen(
             }
         }
 
-        Spacer(Modifier.height(24.dp))
-        SectionHeader("Motorcycle")
+        Spacer(Modifier.height(20.dp))
+        SectionHeader("Motocicleta")
         SettingsGroup {
             Row(
                 Modifier.fillMaxWidth().clickable(onClick = onChangeBike).padding(vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(bikeName.ifEmpty { "Not selected" }, style = MaterialTheme.typography.bodyLarge)
+                    Text(bikeName.ifEmpty { "Sin seleccionar" }, style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        "Tap to switch head unit",
+                        "Pulsa para cambiar de cuadro",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Text(
-                    "Change",
+                    "Cambiar",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
@@ -217,17 +436,17 @@ internal fun SettingsScreen(
         }
 
         if (wifiSupported) {
-            Spacer(Modifier.height(24.dp))
-            SectionHeader("Wi-Fi link (experimental)")
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Enlace Wi-Fi (experimental)")
             SettingsGroup {
                 Row(
                     Modifier.fillMaxWidth().clickable { onWifiEnabled(!wifiEnabled) }.padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Connect over Wi-Fi", style = MaterialTheme.typography.bodyLarge)
+                        Text("Conectar por Wi-Fi", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "Use the bike's Wi-Fi instead of the USB cable.",
+                            "Usa el Wi-Fi de la moto en lugar del cable USB.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -240,115 +459,26 @@ internal fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Scan bike Wi-Fi", style = MaterialTheme.typography.bodyLarge)
+                        Text("Buscar Wi-Fi de la moto", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            wifiStatus ?: "Not scanned yet",
+                            wifiStatus ?: "Sin escanear aún",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Text(
-                        "Scan",
+                        "Buscar",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
             }
-            Text(
-                "Join the bike's Wi-Fi in Android settings first (keep it connected even without internet). " +
-                    "The dash is found automatically; scan only if it doesn't connect (takes a few minutes).",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
-            )
-        }
-
-        Spacer(Modifier.height(24.dp))
-        SectionHeader("Mirroring")
-        SettingsGroup {
-            SettingSlider("Image quality", "$quality", quality.toFloat(), 10f, 80f) { onQuality(it.roundToInt()) }
-            GroupDivider()
-            SettingSlider("Max frame rate", "$maxFps fps", maxFps.toFloat(), 5f, 30f, steps = 24) { onMaxFps(it.roundToInt()) }
-        }
-        Text(
-            "Higher quality looks sharper but uses more Bluetooth bandwidth. Changes apply live on iOS.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
-        )
-
-        if (iosTuningEnabled) {
-            Spacer(Modifier.height(24.dp))
-            SectionHeader("iOS Performance Tuning")
-            SettingsGroup {
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text("Streaming mode", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(6.dp))
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                        val presets = StreamPreset.entries
-                        presets.forEachIndexed { idx, preset ->
-                            SegmentedButton(
-                                selected = streamPreset == preset,
-                                onClick = { onStreamPreset(preset) },
-                                shape = SegmentedButtonDefaults.itemShape(idx, presets.size),
-                            ) { Text(preset.label, maxLines = 1) }
-                        }
-                    }
-                }
-                GroupDivider()
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text("Screen framing", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(6.dp))
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                        val layouts = ScaleLayoutMode.entries
-                        layouts.forEachIndexed { idx, layout ->
-                            SegmentedButton(
-                                selected = scaleLayout == layout,
-                                onClick = { onScaleLayout(layout) },
-                                shape = SegmentedButtonDefaults.itemShape(idx, layouts.size),
-                            ) { Text(layout.label, maxLines = 1) }
-                        }
-                    }
-                }
-                GroupDivider()
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text("JPEG encoder", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(6.dp))
-                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                        val modes = CodecMode.entries
-                        modes.forEachIndexed { idx, mode ->
-                            SegmentedButton(
-                                selected = codecMode == mode,
-                                onClick = { onCodecMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                            ) { Text(mode.label, maxLines = 1) }
-                        }
-                    }
-                }
-                if (appGroupStatus != null) {
-                    GroupDivider()
-                    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                        Text("Extension link (App Group)", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            appGroupStatus,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-            Text(
-                "Auto Turbo uses navigation-tuned quantization + optimized Huffman (~60% smaller frames at equal text sharpness) and falls back automatically if the dash rejects it. Fill 2:1 removes black bars and enlarges map labels.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
-            )
         }
 
         if (dashSupported) {
-            Spacer(Modifier.height(24.dp))
-            SectionHeader("Dedicated dash display (experimental)")
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Pantalla virtual dedicada (experimental)")
             SettingsGroup {
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -356,63 +486,56 @@ internal fun SettingsScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (dashEnabled) "On" else "Off",
+                            if (dashEnabled) "Activada" else "Desactivada",
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            "Keep your nav app on the dash with the phone screen off.",
+                            "Mantén el navegador en el cuadro con la pantalla del móvil apagada.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (dashEnabled) {
-                        OutlinedButton(onClick = onDisableDash, shape = RoundedCornerShape(12.dp)) { Text("Disable") }
+                        OutlinedButton(onClick = onDisableDash, shape = RoundedCornerShape(12.dp)) { Text("Desactivar") }
                     } else {
-                        Button(onClick = onSetUpDash, shape = RoundedCornerShape(12.dp)) { Text("Set up") }
+                        Button(onClick = onSetUpDash, shape = RoundedCornerShape(12.dp)) { Text("Configurar") }
                     }
                 }
                 if (dashEnabled) {
                     GroupDivider()
-                    LinkRow("Re-run setup (after a restart)") { onSetUpDash() }
+                    LinkRow("Volver a configurar (tras reiniciar)") { onSetUpDash() }
                 }
                 GroupDivider()
                 DashResolutionSelector(dashResolution, onDashResolution)
                 GroupDivider()
                 DashDpiSelector(dashDpi, onDashDpi)
                 GroupDivider()
-                PixelMarginSelector("Left margin", dashMargins.left, DashMargins.MAX_LEFT) { onDashMargins(dashMargins.copy(left = it)) }
+                PixelMarginSelector("Margen izquierdo", dashMargins.left, DashMargins.MAX_LEFT) { onDashMargins(dashMargins.copy(left = it)) }
                 GroupDivider()
-                PixelMarginSelector("Bottom margin", dashMargins.bottom, DashMargins.MAX_BOTTOM) { onDashMargins(dashMargins.copy(bottom = it)) }
+                PixelMarginSelector("Margen inferior", dashMargins.bottom, DashMargins.MAX_BOTTOM) { onDashMargins(dashMargins.copy(bottom = it)) }
                 GroupDivider()
                 MarginColorSelector(dashMarginColor, onDashMarginColor)
                 GroupDivider()
                 DashAppSelector(dashApps, selectedDashApp, onDashApp)
             }
-            Text(
-                "Casts the real app to the dash in landscape with the screen off. Run setup once " +
-                    "while Wi-Fi is connected; after that it can start without Wi-Fi until restart.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
-            )
         }
 
-        Spacer(Modifier.height(24.dp))
-        SectionHeader("About")
+        Spacer(Modifier.height(20.dp))
+        SectionHeader("Acerca de")
         SettingsGroup {
             AppRow()
             GroupDivider()
-            LinkRow("Source code") { uriHandler.openUri(REPO_URL) }
+            LinkRow("Código fuente") { uriHandler.openUri(REPO_URL) }
             GroupDivider()
-            LinkRow("Report an issue") { uriHandler.openUri("$REPO_URL/issues") }
+            LinkRow("Informar de un problema") { uriHandler.openUri("$REPO_URL/issues") }
             GroupDivider()
             if (onShareLogs != null) {
-                LinkRow("Share diagnostic logs") { onShareLogs() }
+                LinkRow("Compartir registros de diagnóstico") { onShareLogs() }
                 GroupDivider()
             }
-            LinkRow("Changelog") { uriHandler.openUri("$REPO_URL/blob/main/CHANGELOG.md") }
+            LinkRow("Historial de cambios") { uriHandler.openUri("$REPO_URL/blob/main/CHANGELOG.md") }
             GroupDivider()
-            LinkRow("Third-party notices") { uriHandler.openUri("$REPO_URL/blob/main/THIRD-PARTY-NOTICES.md") }
+            LinkRow("Avisos de terceros") { uriHandler.openUri("$REPO_URL/blob/main/THIRD-PARTY-NOTICES.md") }
         }
 
         Spacer(Modifier.height(28.dp))
@@ -487,7 +610,7 @@ private fun DashDpiSelector(dpi: Int, onDpi: (Int) -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { onDpi(DashDpi.snap(value - DashDpi.STEP)) },
                 enabled = value > DashDpi.MIN, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Filled.Remove, contentDescription = "Decrease DPI by 10")
+                Icon(Icons.Filled.Remove, contentDescription = "Reducir DPI en 10")
             }
             Slider(value = value.toFloat(),
                 onValueChange = { onDpi(DashDpi.snap(it.roundToInt())) },
@@ -496,7 +619,7 @@ private fun DashDpiSelector(dpi: Int, onDpi: (Int) -> Unit) {
                 modifier = Modifier.weight(1f))
             IconButton(onClick = { onDpi(DashDpi.snap(value + DashDpi.STEP)) },
                 enabled = value < DashDpi.MAX, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Filled.Add, contentDescription = "Increase DPI by 10")
+                Icon(Icons.Filled.Add, contentDescription = "Aumentar DPI en 10")
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -518,12 +641,12 @@ private fun PixelMarginSelector(label: String, px: Int, maximum: Int, onChange: 
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { onChange((value - 1).coerceAtLeast(0)) }, enabled = value > 0, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Filled.Remove, contentDescription = "Decrease $label")
+                Icon(Icons.Filled.Remove, contentDescription = "Reducir $label")
             }
             Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt().coerceIn(0, maximum)) },
                 valueRange = 0f..maximum.toFloat(), modifier = Modifier.weight(1f))
             IconButton(onClick = { onChange((value + 1).coerceAtMost(maximum)) }, enabled = value < maximum, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Filled.Add, contentDescription = "Increase $label")
+                Icon(Icons.Filled.Add, contentDescription = "Aumentar $label")
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -532,17 +655,18 @@ private fun PixelMarginSelector(label: String, px: Int, maximum: Int, onChange: 
         }
     }
 }
+
 @Composable
 private fun MarginColorSelector(selected: DashMarginColor, onSelect: (DashMarginColor) -> Unit) {
     var choosing by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clickable { choosing = true }.padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Margin color", style = MaterialTheme.typography.bodyLarge)
+            Text("Color del margen", style = MaterialTheme.typography.bodyLarge)
             Text(selected.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Text("Change", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+        Text("Cambiar", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
     }
-    if (choosing) AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Margin color") },
+    if (choosing) AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Color del margen") },
         text = { Column { DashMarginColor.values().forEachIndexed { i, option ->
             Row(Modifier.fillMaxWidth().clickable { onSelect(option); choosing = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(option.label, modifier = Modifier.weight(1f))
@@ -550,8 +674,9 @@ private fun MarginColorSelector(selected: DashMarginColor, onSelect: (DashMargin
             }
             if (i < DashMarginColor.values().lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
         } } },
-        confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } })
+        confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancelar") } })
 }
+
 @Composable
 private fun DashResolutionSelector(
     selected: DashResolution,
@@ -564,15 +689,15 @@ private fun DashResolutionSelector(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("Map layout size", style = MaterialTheme.typography.bodyLarge)
+            Text("Tamaño del mapa", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "${selected.label} — The image always fits the dashboard.",
+                "${selected.label} — La imagen siempre se ajusta al cuadro.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Text(
-            "Change",
+            "Cambiar",
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.primary,
@@ -582,7 +707,7 @@ private fun DashResolutionSelector(
     if (choosing) {
         AlertDialog(
             onDismissRequest = { choosing = false },
-            title = { Text("Map layout size") },
+            title = { Text("Tamaño del mapa") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     DashResolution.values().forEachIndexed { index, option ->
@@ -602,7 +727,7 @@ private fun DashResolutionSelector(
             },
             confirmButton = {
                 TextButton(onClick = { choosing = false }) {
-                    Text("Cancel")
+                    Text("Cancelar")
                 }
             },
         )
@@ -622,23 +747,23 @@ private fun DashAppSelector(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("App to display", style = MaterialTheme.typography.bodyLarge)
+            Text("App a mostrar", style = MaterialTheme.typography.bodyLarge)
             Text(
-                selected?.label ?: if (selectedPackage != null) "Unavailable — select another app" else "Not selected",
+                selected?.label ?: if (selectedPackage != null) "No disponible — elige otra app" else "Sin seleccionar",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Text("Change", style = MaterialTheme.typography.labelLarge,
+        Text("Cambiar", style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
     }
     if (choosing) {
         AlertDialog(
             onDismissRequest = { choosing = false },
-            title = { Text("App to display") },
+            title = { Text("App a mostrar") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    if (apps.isEmpty()) Text("No launchable applications found.")
+                    if (apps.isEmpty()) Text("No se encontraron aplicaciones.")
                     apps.forEach { app ->
                         Row(
                             Modifier.fillMaxWidth().clickable {
@@ -656,7 +781,7 @@ private fun DashAppSelector(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } },
+            confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancelar") } },
         )
     }
 }
@@ -673,9 +798,9 @@ private fun ResolutionDialogRow(
     ) {
         Text(
             when (option) {
-                DashResolution.Scale1 -> "${option.label} — Low detail · lower battery"
-                DashResolution.Balanced -> "${option.label} — Recommended"
-                DashResolution.Scale3 -> "${option.label} — High detail · higher battery"
+                DashResolution.Scale1 -> "${option.label} — Bajo detalle · menos batería"
+                DashResolution.Balanced -> "${option.label} — Recomendado"
+                DashResolution.Scale3 -> "${option.label} — Alto detalle · más batería"
                 else -> option.label
             },
             modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
@@ -708,7 +833,7 @@ private fun AppRow() {
         Column {
             Text("Pillion", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
-                "Version ${AppInfo.VERSION}",
+                "Versión ${AppInfo.VERSION}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -740,14 +865,14 @@ private fun MadeByCredit(onClick: () -> Unit) {
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Made with ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Hecho con ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Icon(
             Icons.Filled.Favorite,
             contentDescription = null,
             tint = Color(0xFFFF5C8A),
             modifier = Modifier.size(13.dp),
         )
-        Text(" by ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(" por ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
             "@alexandrevega",
             style = MaterialTheme.typography.bodySmall,

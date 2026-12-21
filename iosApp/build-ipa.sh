@@ -13,13 +13,15 @@ CONFIG="${1:-Release}"
 DD="build/ipa"
 SPM_CACHE="build/spm-cache"
 
-# Assert app & extension Info.plist versions match (mismatch silently breaks the broadcast picker).
+# Assert app & extension Info.plist versions match (mismatch silently breaks the broadcast picker / widgets).
 APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' iosApp/Info.plist)
 EXT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Extension/Info.plist)
+WGT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' WidgetExtension/Info.plist)
 APP_BLD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' iosApp/Info.plist)
 EXT_BLD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Extension/Info.plist)
-if [ "$APP_VER" != "$EXT_VER" ] || [ "$APP_BLD" != "$EXT_BLD" ]; then
-  echo "error: version mismatch between iosApp ($APP_VER/$APP_BLD) and Extension ($EXT_VER/$EXT_BLD)" >&2
+WGT_BLD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' WidgetExtension/Info.plist)
+if [ "$APP_VER" != "$EXT_VER" ] || [ "$APP_BLD" != "$EXT_BLD" ] || [ "$APP_VER" != "$WGT_VER" ] || [ "$APP_BLD" != "$WGT_BLD" ]; then
+  echo "error: version mismatch between iosApp ($APP_VER/$APP_BLD), Extension ($EXT_VER/$EXT_BLD), and WidgetExtension ($WGT_VER/$WGT_BLD)" >&2
   exit 1
 fi
 
@@ -68,7 +70,11 @@ if [ -d "$PAYAPP/Frameworks" ]; then
 fi
 
 find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r -d '' appex; do
-  codesign --force --sign - --timestamp=none --entitlements Extension/PillionBroadcast.entitlements "$appex"
+  case "$(basename "$appex")" in
+    PillionWidgets.appex) ENT_FILE="WidgetExtension/PillionWidgets.entitlements" ;;
+    *) ENT_FILE="Extension/PillionBroadcast.entitlements" ;;
+  esac
+  codesign --force --sign - --timestamp=none --entitlements "$ENT_FILE" "$appex"
 done
 codesign --force --sign - --timestamp=none --entitlements iosApp/iosApp.entitlements "$PAYAPP"
 
@@ -82,6 +88,11 @@ find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r 
   grep -q 'group.app.pillion' <<< "$EXT_ENTS" \
     || { echo "error: $appex missing group.app.pillion entitlement" >&2; exit 1; }
 done
+
+[ -d "$PAYAPP/PlugIns/PillionBroadcast.appex" ] \
+  || { echo "error: PillionBroadcast.appex missing from PlugIns" >&2; exit 1; }
+[ -d "$PAYAPP/PlugIns/PillionWidgets.appex" ] \
+  || { echo "error: PillionWidgets.appex missing from PlugIns" >&2; exit 1; }
 
 [ -d "$PAYAPP/compose-resources/composeResources" ] \
   || { echo "error: Compose resources missing from app bundle" >&2; exit 1; }

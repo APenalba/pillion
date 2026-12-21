@@ -2,6 +2,7 @@ package app.pillion.ios
 
 import app.pillion.core.CodecMode
 import app.pillion.core.DashResolution
+import app.pillion.core.NavApp
 import app.pillion.core.ScaleLayoutMode
 import app.pillion.core.SettingsStore
 import app.pillion.core.StreamPreset
@@ -78,6 +79,34 @@ class IosSettingsStore : SettingsStore {
         defaults.setBool(acknowledged, forKey = DISCLAIMER_KEY)
     }
 
+    override fun guideSeen(): Boolean = defaults.boolForKey(GUIDE_SEEN_KEY)
+
+    override fun setGuideSeen(seen: Boolean) {
+        defaults.setBool(seen, forKey = GUIDE_SEEN_KEY)
+    }
+
+    override fun preferredNavApp(): NavApp? = NavApp.fromId(defaults.stringForKey(NAV_APP_KEY))
+
+    override fun setPreferredNavApp(app: NavApp) {
+        defaults.setObject(app.id, forKey = NAV_APP_KEY)
+    }
+
+    override fun disconnectAlertEnabled(): Boolean =
+        if (defaults.objectForKey(DISCONNECT_ALERT_KEY) == null) true
+        else defaults.boolForKey(DISCONNECT_ALERT_KEY)
+
+    override fun setDisconnectAlertEnabled(enabled: Boolean) {
+        defaults.setBool(enabled, forKey = DISCONNECT_ALERT_KEY)
+    }
+
+    override fun disconnectAlertSound(): Boolean =
+        if (defaults.objectForKey(DISCONNECT_SOUND_KEY) == null) true
+        else defaults.boolForKey(DISCONNECT_SOUND_KEY)
+
+    override fun setDisconnectAlertSound(enabled: Boolean) {
+        defaults.setBool(enabled, forKey = DISCONNECT_SOUND_KEY)
+    }
+
     override fun selectedBikeId(): String? = defaults.stringForKey(BIKE_KEY)
 
     override fun setSelectedBikeId(id: String) {
@@ -96,6 +125,10 @@ class IosSettingsStore : SettingsStore {
         const val LAYOUT_KEY = "stream_layout"
         const val CODEC_KEY = "stream_codec"
         const val DISCLAIMER_KEY = "disclaimer_acknowledged"
+        const val GUIDE_SEEN_KEY = "guide_seen"
+        const val NAV_APP_KEY = "preferred_nav_app"
+        const val DISCONNECT_ALERT_KEY = "disconnect_alert_enabled"
+        const val DISCONNECT_SOUND_KEY = "disconnect_alert_sound"
         const val BIKE_KEY = "selected_bike_id"
     }
 }

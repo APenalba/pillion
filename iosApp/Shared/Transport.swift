@@ -55,12 +55,18 @@ enum BroadcastConfig {
         let presetStr = sharedDefaults?.string(forKey: "stream.preset") ?? ""
         let layoutStr = sharedDefaults?.string(forKey: "stream.layout") ?? ""
         let codecStr = sharedDefaults?.string(forKey: "stream.codec") ?? ""
+        let alertEnabled = sharedDefaults?.object(forKey: "alert.disconnectEnabled") == nil
+            ? true : (sharedDefaults?.bool(forKey: "alert.disconnectEnabled") ?? true)
+        let alertSound = sharedDefaults?.object(forKey: "alert.disconnectSound") == nil
+            ? true : (sharedDefaults?.bool(forKey: "alert.disconnectSound") ?? true)
         return BroadcastSettingsSnapshot(
             maxFps: (1...30).contains(fpsVal) ? fpsVal : 20,
             quality: (10...80).contains(qVal) ? qVal : 55,
             preset: StreamPreset(rawValue: presetStr) ?? .balanced,
             layout: ScaleLayout(rawValue: layoutStr) ?? .fill,
-            codec: CodecPreference(rawValue: codecStr) ?? .auto
+            codec: CodecPreference(rawValue: codecStr) ?? .auto,
+            disconnectAlertEnabled: alertEnabled,
+            disconnectAlertSound: alertSound
         )
     }
 }

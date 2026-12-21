@@ -2,6 +2,7 @@ package app.pillion
 
 import androidx.compose.ui.window.ComposeUIViewController
 import app.pillion.core.MirrorController
+import app.pillion.core.NavApp
 import app.pillion.core.PreviewController
 import app.pillion.core.UnsupportedController
 import app.pillion.core.headunit.registerBuiltInHeadUnits
@@ -18,15 +19,19 @@ fun MainViewController(
     naviliteController: BroadcastMirrorController,
     sdlController: MirrorController?,
     appGroupStatus: String?,
+    availableNavAppIds: List<String>,
+    onOpenNavApp: ((String) -> Unit)?,
+    onRequestNotificationPermission: (() -> Unit)?,
     onShareDebugLog: (() -> Unit)?,
 ): UIViewController {
     registerBuiltInHeadUnits()
     val store = IosSettingsStore()
+    val navApps = availableNavAppIds.mapNotNull { NavApp.fromId(it) }
     return ComposeUIViewController {
         App(
             controllerFor = { profile ->
                 if (profile.requiresUsb) {
-                    sdlController ?: UnsupportedController("USB / SDL is unavailable on this device")
+                    sdlController ?: UnsupportedController("USB / SDL no está disponible en este dispositivo")
                 } else {
                     naviliteController
                 }
@@ -37,6 +42,10 @@ fun MainViewController(
             isIos = true,
             appGroupStatus = appGroupStatus,
             onStreamingSettingsChanged = { settings -> naviliteController.syncSettings(settings) },
+            bikeConnection = naviliteController.bikeConnection,
+            availableNavApps = navApps,
+            onOpenNavApp = onOpenNavApp?.let { cb -> { app -> cb(app.id) } },
+            onRequestNotificationPermission = onRequestNotificationPermission,
         )
     }
 }
@@ -50,6 +59,7 @@ fun MainViewControllerPreview(): UIViewController {
             updateChecker = null,
             settingsStore = IosSettingsStore(),
             isIos = true,
+            availableNavApps = NavApp.entries,
         )
     }
 }

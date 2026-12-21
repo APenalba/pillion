@@ -85,7 +85,7 @@ fun OnboardingScreen(
                         onClick = { scope.launch { pager.animateScrollToPage(selectionPage) } },
                         modifier = Modifier.align(Alignment.CenterEnd),
                     ) {
-                        Text("Skip", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Saltar", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -111,18 +111,18 @@ fun OnboardingScreen(
             if (pager.currentPage < selectionPage) {
                 Button(
                     onClick = { scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                     ),
                 ) {
-                    Text("Continue", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Continuar", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 // Keep the bottom height stable so the dots don't jump when the button disappears.
-                Spacer(Modifier.height(54.dp))
+                Spacer(Modifier.height(60.dp))
             }
         }
     }
@@ -144,15 +144,14 @@ private fun WelcomePage() {
         Text(BRAND, style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
         Spacer(Modifier.height(12.dp))
         Text(
-            "Turn your phone into your motorcycle's dash.",
+            "Convierte tu móvil en el cuadro de tu moto.",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Navigation, speed and maps — projected right onto the screen built into your bike, where you can " +
-                "actually see them at a glance.",
+            "Navegación y mapas proyectados directamente en la pantalla TFT de tu moto, donde puedes verlos de un vistazo.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -167,10 +166,10 @@ private fun HowItConnectsPage() {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("How it connects", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Cómo se conecta", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Two ways to reach the dash, depending on what your bike supports.",
+            "Dos formas de llegar al cuadro, según lo que soporte tu moto.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -178,19 +177,19 @@ private fun HowItConnectsPage() {
         FeatureRow(
             Icons.Filled.Bluetooth,
             "Bluetooth",
-            "Wireless. Sends a fast slideshow of your screen — perfect for turn-by-turn navigation.",
+            "Inalámbrico. Envía imágenes rápidas de tu pantalla, ideal para navegación paso a paso.",
         )
         Spacer(Modifier.height(18.dp))
         FeatureRow(
             Icons.Filled.Usb,
             "USB",
-            "A wired connection with smooth, full-motion video — great for maps and live navigation.",
+            "Conexión por cable con vídeo fluido para mapas y navegación en vivo.",
         )
         Spacer(Modifier.height(18.dp))
         FeatureRow(
             Icons.Filled.Map,
-            "More bikes over time",
-            "We're adding support for more motorcycles and dashes — just keep the app updated.",
+            "Más motos pronto",
+            "Vamos añadiendo soporte para más modelos y cuadros.",
         )
     }
 }
@@ -198,10 +197,10 @@ private fun HowItConnectsPage() {
 @Composable
 private fun SelectionPage(profiles: List<HeadUnitProfile>, onSelect: (HeadUnitProfile) -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Text("Choose your motorcycle", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Elige tu motocicleta", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Pick the head unit your bike uses. You can change this anytime in Settings.",
+            "Selecciona el cuadro que usa tu moto. Puedes cambiarlo en cualquier momento desde Ajustes.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -216,8 +215,8 @@ private fun SelectionPage(profiles: List<HeadUnitProfile>, onSelect: (HeadUnitPr
 @Composable
 private fun TrademarkNotice() {
     Text(
-        "Yamaha, StreetCross and Motorize are trademarks of their respective owners. Pillion is an " +
-            "independent project and is not affiliated with, endorsed, or sponsored by them.",
+        "Yamaha, StreetCross y Motorize son marcas registradas de sus respectivos propietarios. Pillion es un " +
+            "proyecto independiente sin afiliación ni respaldo oficial.",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
         textAlign = TextAlign.Center,
@@ -240,12 +239,12 @@ private fun BikeCard(profile: HeadUnitProfile, onClick: () -> Unit) {
             Spacer(Modifier.size(16.dp))
             Column(Modifier.weight(1f)) {
                 // Framed by the Garmin companion app it works with (nominative compatibility), not "Yamaha".
-                val title = if (profile.compatibleApp.isNotEmpty()) "${profile.compatibleApp}-compatible"
+                val title = if (profile.compatibleApp.isNotEmpty()) "Compatible con ${profile.compatibleApp}"
                 else profile.displayName
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    if (usb) "USB cable to the bike" else "Wireless over Bluetooth",
+                    if (usb) "Cable USB a la moto" else "Inalámbrico por Bluetooth",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -272,8 +271,8 @@ private fun BikeCard(profile: HeadUnitProfile, onClick: () -> Unit) {
 @Composable
 private fun CapabilityPill(video: VideoPreference) {
     val (label, icon) = when (video) {
-        is VideoPreference.H264 -> "Full-motion video" to Icons.Filled.Bolt
-        is VideoPreference.JpegSlideshow -> "Slideshow" to Icons.Filled.Speed
+        is VideoPreference.H264 -> "Vídeo fluido" to Icons.Filled.Bolt
+        is VideoPreference.JpegSlideshow -> "Secuencia rápida" to Icons.Filled.Speed
     }
     Surface(
         shape = RoundedCornerShape(8.dp),

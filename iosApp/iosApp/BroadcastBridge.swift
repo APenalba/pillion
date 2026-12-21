@@ -1,16 +1,19 @@
 import SwiftUI
 import ReplayKit
+import UserNotifications
 import ComposeApp
 import PillionCore
 
 /// Connects the shared Compose UI to iOS screen broadcasting:
-/// - "Start mirroring" button -> triggers the system broadcast picker,
+/// - "Iniciar emisión" button -> triggers the system broadcast picker,
 /// - live Settings changes -> atomically synced to `PillionBroadcast` via App Group + Darwin ping,
-/// - extension broadcast start/stop/stats Darwin notifications -> shared `MirrorState` with LIVE FPS!
+/// - live `EAAccessoryManager` bike detection -> Home screen status card,
+/// - extension broadcast start/stop/stats Darwin notifications -> shared `MirrorState` + Dynamic Island Live Activity!
 final class BroadcastBridge: ObservableObject {
     let controller: BroadcastMirrorController        // NaviLite (Bluetooth / MFi via ReplayKit)
     let sdlController: SdlBroadcastController        // SDL (USB / iAP2)
     private let sdlSession: SdlSession
+    private var bikeMonitor: BikeAccessoryMonitor?
     private weak var picker: RPSystemBroadcastPickerView?
     private var foregroundObserver: NSObjectProtocol?
     private var lastSettingsWriteAt: TimeInterval = 0
@@ -40,12 +43,17 @@ final class BroadcastBridge: ObservableObject {
         self.sdlController.onStart = { [weak self] in self?.sdlSession.start() }
         self.sdlController.onStop = { [weak self] in self?.sdlSession.stop() }
 
+        bikeMonitor = BikeAccessoryMonitor { [weak self] state in
+            self?.controller.updateBikeConnection(connected: state.connected, accessoryName: state.accessoryName)
+        }
+
         observeBroadcastSignals()
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.bikeMonitor?.refresh()
             self?.refreshStatsFromExtension()
         }
         // Hydrate immediately in case broadcast was started from iOS Control Center.
@@ -79,16 +87,23 @@ final class BroadcastBridge: ObservableObject {
     func makeViewController() -> UIViewController {
         let groupStatus: String
         if let id = AppGroup.id {
-            groupStatus = "Active (\(id))"
+            groupStatus = "Activo (\(id))"
         } else {
-            groupStatus = "Unavailable — settings/live FPS limited (tried \(AppGroup.candidates.prefix(2).joined(separator: ", ")))"
+            groupStatus = "No disponible — telemetría/ajustes limitados (probados \(AppGroup.candidates.prefix(2).joined(separator: ", ")))"
         }
         return MainViewControllerKt.MainViewController(
             naviliteController: controller,
             sdlController: sdlController,
             appGroupStatus: groupStatus,
+            availableNavAppIds: NavAppLauncher.availableAppIds(),
+            onOpenNavApp: { appId in NavAppLauncher.open(appId: appId) },
+            onRequestNotificationPermission: { Self.requestNotificationPermission() },
             onShareDebugLog: { DebugLogShare.present() }
         )
+    }
+
+    private static func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     /// Called by `BroadcastPickerHost` once the (hidden) picker view exists.
@@ -111,7 +126,9 @@ final class BroadcastBridge: ObservableObject {
             quality: Int(cfg.quality),
             preset: StreamPreset(rawValue: cfg.preset) ?? .balanced,
             layout: ScaleLayout(rawValue: cfg.layout) ?? .fill,
-            codec: CodecPreference(rawValue: cfg.codec) ?? .auto
+            codec: CodecPreference(rawValue: cfg.codec) ?? .auto,
+            disconnectAlertEnabled: cfg.disconnectAlertEnabled,
+            disconnectAlertSound: cfg.disconnectAlertSound
         )
         // Debounce rapid slider drags slightly (80 ms) while still flushing immediately on first edit.
         pendingSettingsWork?.cancel()
@@ -148,10 +165,13 @@ final class BroadcastBridge: ObservableObject {
                 case "app.pillion.broadcast.started":
                     bridge.setBroadcastActive(true)
                     bridge.controller.setActive(active: true)
+                    let initial = LiveActivityPresentation.from(snapshot: BroadcastStatsSnapshot(phase: .connecting))
+                    PillionLiveActivityBridge.startIfNeeded(bikeName: "Yamaha", presentation: initial)
                     bridge.refreshStatsFromExtension()
                 case "app.pillion.broadcast.stopped":
                     bridge.setBroadcastActive(false)
                     bridge.controller.setActive(active: false)
+                    PillionLiveActivityBridge.end()
                 case "app.pillion.broadcast.stats":
                     bridge.refreshStatsFromExtension()
                 default:
@@ -175,18 +195,23 @@ final class BroadcastBridge: ObservableObject {
             if activeBroadcast && age > 10.0 {
                 setBroadcastActive(false)
                 controller.setActive(active: false)
+                PillionLiveActivityBridge.end()
             } else if activeBroadcast {
                 controller.setActive(active: true)
             }
             return
         }
+
+        let presentation = LiveActivityPresentation.from(snapshot: snap)
         switch snap.phase {
         case .idle:
             setBroadcastActive(false)
             controller.setActive(active: false)
+            PillionLiveActivityBridge.end()
         case .waiting, .connecting, .reconnecting:
             setBroadcastActive(true)
             controller.setConnecting()
+            PillionLiveActivityBridge.startIfNeeded(bikeName: "Yamaha", presentation: presentation)
         case .streaming, .paused:
             setBroadcastActive(true)
             controller.updateStats(
@@ -195,11 +220,13 @@ final class BroadcastBridge: ObservableObject {
                 linkKBps: snap.linkKBps,
                 ackMs: Int32(snap.ackMs),
                 effectiveQuality: Int32(snap.effectiveQuality),
-                codecLabel: snap.phase == .paused ? "\(snap.codec) · paused" : snap.codec
+                codecLabel: snap.phase == .paused ? "\(snap.codec) · en pausa" : snap.codec
             )
+            PillionLiveActivityBridge.startIfNeeded(bikeName: "Yamaha", presentation: presentation)
         case .error:
             setBroadcastActive(true)
-            controller.setError(message: snap.error ?? "Connection error")
+            controller.setError(message: snap.error ?? "Error de conexión")
+            PillionLiveActivityBridge.update(presentation: presentation)
         }
     }
 }

@@ -40,6 +40,14 @@ interface SettingsStore {
     fun setCodecMode(mode: CodecMode) {}
     fun disclaimerAcknowledged(): Boolean = false
     fun setDisclaimerAcknowledged(acknowledged: Boolean) {}
+    fun guideSeen(): Boolean = false
+    fun setGuideSeen(seen: Boolean) {}
+    fun preferredNavApp(): NavApp? = null
+    fun setPreferredNavApp(app: NavApp) {}
+    fun disconnectAlertEnabled(): Boolean = true
+    fun setDisconnectAlertEnabled(enabled: Boolean) {}
+    fun disconnectAlertSound(): Boolean = true
+    fun setDisconnectAlertSound(enabled: Boolean) {}
 
     /** The head-unit the user picked at onboarding ([app.pillion.core.headunit.HeadUnitProfile.id]),
      *  or null if they haven't chosen yet (→ show the bike-selection screen). */

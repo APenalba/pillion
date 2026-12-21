@@ -2,8 +2,11 @@ package app.pillion
 
 import app.pillion.core.DashResolution
 import app.pillion.core.MirrorSettings
+import app.pillion.core.NavApp
+import app.pillion.core.StreamPreset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class CoreModelTest {
 
@@ -28,5 +31,23 @@ class CoreModelTest {
         assertEquals(40, s.quality)
         assertEquals(15, s.maxFps)
         assertEquals(DashResolution.DEFAULT, s.dashResolution)
+        assertEquals(true, s.disconnectAlertEnabled)
+        assertEquals(true, s.disconnectAlertSound)
+    }
+
+    @Test
+    fun nav_app_preference_resolves_from_available() {
+        assertEquals(NavApp.Waze, NavApp.resolvePreferred(null, listOf(NavApp.Waze, NavApp.AppleMaps)))
+        assertEquals(NavApp.GoogleMaps, NavApp.resolvePreferred(NavApp.GoogleMaps, listOf(NavApp.Waze, NavApp.GoogleMaps)))
+        assertEquals(NavApp.AppleMaps, NavApp.resolvePreferred(NavApp.Waze, listOf(NavApp.AppleMaps)))
+        assertNull(NavApp.resolvePreferred(NavApp.Waze, emptyList()))
+        assertEquals(NavApp.GoogleMaps, NavApp.fromId("googlemaps"))
+    }
+
+    @Test
+    fun stream_preset_wire_values_are_preserved() {
+        assertEquals(StreamPreset.Performance, StreamPreset.fromWire("performance"))
+        assertEquals(StreamPreset.Balanced, StreamPreset.fromWire("balanced"))
+        assertEquals(StreamPreset.Sharpness, StreamPreset.fromWire("sharpness"))
     }
 }

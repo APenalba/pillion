@@ -30,7 +30,7 @@ targets:
     sources:
       - path: iosApp
       - path: Shared
-        includes: [AppGroup.swift, DebugLog.swift]   # the rest of Shared is extension-only
+        includes: [AppGroup.swift, DebugLog.swift, PillionLiveActivityAttributes.swift]   # the rest of Shared is extension-only
     configFiles:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
@@ -41,6 +41,8 @@ targets:
           - group.app.pillion
     dependencies:
       - target: PillionBroadcast
+        embed: true
+      - target: PillionWidgets
         embed: true
       - package: SmartDeviceLink
         product: SmartDeviceLink
@@ -122,3 +124,28 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.pillion.dev.broadcast
         INFOPLIST_FILE: Extension/Info.plist
+
+  PillionWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: WidgetExtension
+      - path: Shared
+        includes: [AppGroup.swift, DebugLog.swift, PillionLiveActivityAttributes.swift]
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    entitlements:
+      path: WidgetExtension/PillionWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.pillion
+    dependencies:
+      - package: PillionCore
+        product: PillionCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.pillion.dev.widgets
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        SKIP_INSTALL: YES

@@ -1,5 +1,6 @@
 package app.pillion.ios
 
+import app.pillion.core.BikeConnectionInfo
 import app.pillion.core.MirrorController
 import app.pillion.core.MirrorSettings
 import app.pillion.core.MirrorState
@@ -15,14 +16,17 @@ data class IosStreamConfig(
     val preset: String,
     val layout: String,
     val codec: String,
+    val disconnectAlertEnabled: Boolean = true,
+    val disconnectAlertSound: Boolean = true,
 )
 
 /**
  * Backs the Pillion "Start mirroring" button on iOS with the ReplayKit Broadcast Upload Extension.
  *
  * Syncs live settings to the out-of-process extension (both atomic JSON via [onSettingsChanged]
- * and App Group UserDefaults fallback) and surfaces live FPS / throughput / ACK / codec telemetry
- * pushed back from the extension via Darwin notifications + shared App Group container.
+ * and App Group UserDefaults fallback), tracks live EAAccessoryManager bike presence, and surfaces
+ * live FPS / throughput / ACK / codec telemetry pushed back from the extension via Darwin
+ * notifications + shared App Group container.
  */
 class BroadcastMirrorController : MirrorController {
     /** Set by the Swift shell: shows the system broadcast picker (start or stop). */
@@ -37,6 +41,9 @@ class BroadcastMirrorController : MirrorController {
     private val _state = MutableStateFlow<MirrorState>(MirrorState.Idle)
     override val state: StateFlow<MirrorState> = _state.asStateFlow()
 
+    private val _bikeConnection = MutableStateFlow<BikeConnectionInfo?>(null)
+    val bikeConnection: StateFlow<BikeConnectionInfo?> = _bikeConnection.asStateFlow()
+
     fun syncSettings(settings: MirrorSettings) {
         val cfg = IosStreamConfig(
             maxFps = settings.maxFps,
@@ -44,6 +51,8 @@ class BroadcastMirrorController : MirrorController {
             preset = settings.streamPreset.wireValue,
             layout = settings.scaleLayout.wireValue,
             codec = settings.codecMode.wireValue,
+            disconnectAlertEnabled = settings.disconnectAlertEnabled,
+            disconnectAlertSound = settings.disconnectAlertSound,
         )
         appGroup?.let { NSUserDefaults(suiteName = it) }?.apply {
             setInteger(cfg.maxFps.toLong(), forKey = "stream.maxFps")
@@ -51,8 +60,14 @@ class BroadcastMirrorController : MirrorController {
             setObject(cfg.preset, forKey = "stream.preset")
             setObject(cfg.layout, forKey = "stream.layout")
             setObject(cfg.codec, forKey = "stream.codec")
+            setBool(cfg.disconnectAlertEnabled, forKey = "alert.disconnectEnabled")
+            setBool(cfg.disconnectAlertSound, forKey = "alert.disconnectSound")
         }
         onSettingsChanged?.invoke(cfg)
+    }
+
+    fun updateBikeConnection(connected: Boolean, accessoryName: String?) {
+        _bikeConnection.value = BikeConnectionInfo(connected = connected, accessoryName = accessoryName)
     }
 
     override fun start(settings: MirrorSettings) {

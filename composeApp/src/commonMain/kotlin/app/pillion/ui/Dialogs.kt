@@ -16,22 +16,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.pillion.core.UpdateInfo
 
-/** Shown on every launch — a safety acknowledgement for experimental, ride-time software. */
+/** Safety acknowledgement for experimental, ride-time software. */
 @Composable
 internal fun ExperimentalDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Filled.Warning, contentDescription = null) },
-        title = { Text("Experimental software") },
+        title = { Text("Software experimental") },
         text = {
             Text(
-                "Pillion is experimental and provided as-is — use it entirely at your own risk. " +
-                    "Set your route before you ride and keep your eyes on the road; never interact " +
-                    "with your phone while moving. Not affiliated with, or endorsed by, Yamaha or Garmin.",
+                "Pillion es experimental y se ofrece tal cual, bajo tu propia responsabilidad. " +
+                    "Configura la ruta antes de iniciar la marcha y mantén la vista en la carretera; " +
+                    "nunca manipules el móvil en movimiento. No está afiliado ni avalado por Yamaha ni Garmin.",
             )
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("I understand") }
+            TextButton(onClick = onDismiss) { Text("Entendido") }
         },
     )
 }
@@ -42,10 +42,10 @@ internal fun UpdateDialog(update: UpdateInfo, onUpdate: () -> Unit, onDismiss: (
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Filled.SystemUpdate, contentDescription = null) },
-        title = { Text("Update available") },
+        title = { Text("Actualización disponible") },
         text = {
             Column {
-                Text("Pillion ${update.version} is available.")
+                Text("Pillion ${update.version} está disponible.")
                 if (update.notes.isNotBlank()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
@@ -56,7 +56,7 @@ internal fun UpdateDialog(update: UpdateInfo, onUpdate: () -> Unit, onDismiss: (
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onUpdate) { Text("Get update") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Later") } },
+        confirmButton = { TextButton(onClick = onUpdate) { Text("Descargar") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Más tarde") } },
     )
 }

@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import ImageIO
 import ExternalAccessory
+import UserNotifications
 import os
 import PillionCore
 
@@ -32,6 +33,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var readerDone = false
     private var sessionTransport = "bike"
     private var dash = NaviLite.defaultDashSize
+    private var disconnectTracker = DisconnectAlertTracker()
+    private var eaObservers: [NSObjectProtocol] = []
 
     // Per-1s telemetry accumulators (guarded by `stateCond`).
     private var statAcks = 0
@@ -65,6 +68,8 @@ class SampleHandler: RPBroadcastSampleHandler {
         DebugLog.rotate(header: logHeader(settings: initialSettings))
         extLog("PillionExt: settings — fps=\(initialSettings.maxFps) q=\(initialSettings.quality) preset=\(initialSettings.preset.rawValue) layout=\(initialSettings.layout.rawValue) codec=\(initialSettings.codec.rawValue)")
         registerSettingsObserver()
+        registerAccessoryObservers()
+        disconnectTracker.reset()
         publishStats(phase: .waiting)
         BroadcastSignal.post(BroadcastSignal.started)
 
@@ -114,6 +119,87 @@ class SampleHandler: RPBroadcastSampleHandler {
         CFNotificationCenterRemoveObserver(center, me, CFNotificationName(BroadcastSignal.settingsChanged as CFString), nil)
     }
 
+    private func registerAccessoryObservers() {
+        let mgr = EAAccessoryManager.shared()
+        mgr.registerForLocalNotifications()
+        let nc = NotificationCenter.default
+        let connectObs = nc.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: nil) { [weak self] _ in
+            guard let self = self else { return }
+            self.stateCond.lock()
+            self.stateCond.broadcast()
+            self.stateCond.unlock()
+        }
+        let disconnectObs = nc.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+            guard let self = self else { return }
+            let stillPresent = EAAccessoryManager.shared().connectedAccessories.contains {
+                $0.protocolStrings.contains(BroadcastConfig.dashProtocol)
+            }
+            if !stillPresent {
+                self.stateCond.lock()
+                let conn = self.activeConn
+                let transport = self.sessionTransport
+                self.stateCond.broadcast()
+                self.stateCond.unlock()
+                if transport == "bike", let conn = conn {
+                    extLog("PillionExt: EAAccessoryDidDisconnect — closing active bike session")
+                    conn.close()
+                }
+            }
+        }
+        eaObservers = [connectObs, disconnectObs]
+    }
+
+    private func unregisterAccessoryObservers() {
+        let nc = NotificationCenter.default
+        for obs in eaObservers {
+            nc.removeObserver(obs)
+        }
+        eaObservers.removeAll()
+        EAAccessoryManager.shared().unregisterForLocalNotifications()
+    }
+
+    private func notifyBikeDisconnectedIfNeeded() {
+        stateCond.lock()
+        let settings = liveSettings
+        let intentionalStop = !running
+        let shouldAlert = disconnectTracker.shouldNotifyOnDisconnect(
+            alertEnabled: settings.disconnectAlertEnabled,
+            isIntentionalStop: intentionalStop
+        )
+        stateCond.unlock()
+        guard shouldAlert else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Moto desconectada"
+        content.body = "Se perdió la conexión con el cuadro. Se reconectará automáticamente al volver el contacto."
+        if settings.disconnectAlertSound {
+            content.sound = .default
+        }
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+        let req = UNNotificationRequest(identifier: "app.pillion.disconnect", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { error in
+            if let error = error {
+                extLog("PillionExt: disconnect notification error: \(error.localizedDescription)")
+            }
+        }
+        extLog("PillionExt: sent local disconnect notification (sound=\(settings.disconnectAlertSound))")
+    }
+
+    private func clearDisconnectNotification() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["app.pillion.disconnect"])
+    }
+
+    private func waitInSessionLoop(_ seconds: TimeInterval) {
+        let deadline = Date(timeIntervalSinceNow: seconds)
+        stateCond.lock()
+        if running {
+            _ = stateCond.wait(until: deadline)
+        }
+        stateCond.unlock()
+    }
+
     private func markSettingsDirty() {
         stateCond.lock()
         settingsDirty = true
@@ -159,7 +245,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                     extLog("PillionExt: waiting for bike")
                     publishStats(phase: .waiting)
                 }
-                Thread.sleep(forTimeInterval: 1.0)
+                waitInSessionLoop(1.0)
                 continue
             }
 
@@ -178,12 +264,17 @@ class SampleHandler: RPBroadcastSampleHandler {
             do {
                 try next.connect()
                 try handshake(conn: next)
+                stateCond.lock()
+                disconnectTracker.onHandshakeSucceeded()
+                stateCond.unlock()
+                clearDisconnectNotification()
                 streamSession(conn: next)
             } catch {
                 let msg = (error as NSError).localizedDescription
                 extLog("PillionExt session err: \(msg)")
                 publishStats(phase: .reconnecting, error: msg)
                 next.close()
+                notifyBikeDisconnectedIfNeeded()
             }
 
             stateCond.lock()
@@ -193,7 +284,8 @@ class SampleHandler: RPBroadcastSampleHandler {
             if isRunning() {
                 extLog("PillionExt: session ended — retrying")
                 publishStats(phase: .reconnecting)
-                Thread.sleep(forTimeInterval: 1.5)
+                notifyBikeDisconnectedIfNeeded()
+                waitInSessionLoop(1.5)
             }
         }
     }
@@ -652,6 +744,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         )
         snap.write(to: AppGroup.container)
         BroadcastSignal.post(BroadcastSignal.stats)
+        PillionLiveActivityBridge.update(presentation: LiveActivityPresentation.from(snapshot: snap))
     }
 
     private func publishStats(phase: BroadcastStatsSnapshot.Phase, error: String? = nil) {
@@ -671,6 +764,11 @@ class SampleHandler: RPBroadcastSampleHandler {
         )
         snap.write(to: AppGroup.container)
         BroadcastSignal.post(BroadcastSignal.stats)
+        if phase == .idle {
+            PillionLiveActivityBridge.end()
+        } else {
+            PillionLiveActivityBridge.update(presentation: LiveActivityPresentation.from(snapshot: snap))
+        }
     }
 
     // MARK: - ReplayKit Sample Capture (Holds <= 1 IOSurface)
@@ -723,6 +821,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         unregisterSettingsObserver()
+        unregisterAccessoryObservers()
         stateCond.lock()
         running = false
         latestSlot = nil
@@ -734,6 +833,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         conn?.drainOutput(timeout: 0.20)
         conn?.close()
 
+        clearDisconnectNotification()
         publishStats(phase: .idle)
         BroadcastSignal.post(BroadcastSignal.stopped)
     }

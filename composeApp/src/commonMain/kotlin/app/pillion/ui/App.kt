@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalUriHandler
 import app.pillion.core.AppInfo
+import app.pillion.core.BikeConnectionInfo
 import app.pillion.core.DashSetup
 import app.pillion.core.DashDpi
 import app.pillion.core.DashMargins
@@ -22,6 +23,7 @@ import app.pillion.core.CodecMode
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import app.pillion.core.MirrorSettings
+import app.pillion.core.NavApp
 import app.pillion.core.ScaleLayoutMode
 import app.pillion.core.SettingsStore
 import app.pillion.core.StreamPreset
@@ -55,6 +57,10 @@ fun App(
     isIos: Boolean = false,
     appGroupStatus: String? = null,
     onStreamingSettingsChanged: ((MirrorSettings) -> Unit)? = null,
+    bikeConnection: StateFlow<BikeConnectionInfo?> = MutableStateFlow(null),
+    availableNavApps: List<NavApp> = emptyList(),
+    onOpenNavApp: ((NavApp) -> Unit)? = null,
+    onRequestNotificationPermission: (() -> Unit)? = null,
 ) {
     var themeMode by remember { mutableStateOf(settingsStore?.themeMode() ?: ThemeMode.SYSTEM) }
     PillionTheme(themeMode) {
@@ -75,11 +81,17 @@ fun App(
         val controller = remember(profile.id) { controllerFor(profile) }
         val state by controller.state.collectAsState()
         val activeMode by castMode.collectAsState()
+        val liveBikeConnection by bikeConnection.collectAsState()
         var quality by rememberSaveable { mutableStateOf(settingsStore?.quality() ?: 40) }
         var maxFps by rememberSaveable { mutableStateOf(settingsStore?.maxFps() ?: 15) }
         var streamPreset by remember { mutableStateOf(settingsStore?.streamPreset() ?: StreamPreset.Balanced) }
         var scaleLayout by remember { mutableStateOf(settingsStore?.scaleLayout() ?: ScaleLayoutMode.Fill) }
         var codecMode by remember { mutableStateOf(settingsStore?.codecMode() ?: CodecMode.Auto) }
+        var disconnectAlertEnabled by remember { mutableStateOf(settingsStore?.disconnectAlertEnabled() ?: true) }
+        var disconnectAlertSound by remember { mutableStateOf(settingsStore?.disconnectAlertSound() ?: true) }
+        var preferredNavApp by remember {
+            mutableStateOf(NavApp.resolvePreferred(settingsStore?.preferredNavApp(), availableNavApps))
+        }
         var showSettings by rememberSaveable { mutableStateOf(false) }
         var showDashOnboarding by rememberSaveable { mutableStateOf(false) }
         var dashEnabled by remember { mutableStateOf(settingsStore?.dashEnabled() ?: false) }
@@ -92,6 +104,9 @@ fun App(
         var dashStartError by remember { mutableStateOf<String?>(null) }
         var showDisclaimer by rememberSaveable { mutableStateOf(false) }
         var acknowledged by rememberSaveable { mutableStateOf(settingsStore?.disclaimerAcknowledged() ?: false) }
+        var guideSeen by rememberSaveable {
+            mutableStateOf((settingsStore?.guideSeen() ?: false) || (settingsStore?.disclaimerAcknowledged() ?: false))
+        }
         var update by remember { mutableStateOf<UpdateInfo?>(null) }
         var updateDismissed by rememberSaveable { mutableStateOf(false) }
         val uriHandler = LocalUriHandler.current
@@ -108,6 +123,8 @@ fun App(
             streamPreset = streamPreset,
             scaleLayout = scaleLayout,
             codecMode = codecMode,
+            disconnectAlertEnabled = disconnectAlertEnabled,
+            disconnectAlertSound = disconnectAlertSound,
         )
 
         LaunchedEffect(isIos) {
@@ -146,9 +163,13 @@ fun App(
                 },
                 iosTuningEnabled = isIos && !profile.requiresUsb,
                 streamPreset = streamPreset,
-                onStreamPreset = {
-                    streamPreset = it
-                    settingsStore?.setStreamPreset(it)
+                onStreamPreset = { preset ->
+                    streamPreset = preset
+                    maxFps = preset.defaultMaxFps
+                    quality = preset.defaultQuality
+                    settingsStore?.setStreamPreset(preset)
+                    settingsStore?.setMaxFps(preset.defaultMaxFps)
+                    settingsStore?.setQuality(preset.defaultQuality)
                     onStreamingSettingsChanged?.invoke(currentMirrorSettings())
                 },
                 scaleLayout = scaleLayout,
@@ -162,6 +183,25 @@ fun App(
                     codecMode = it
                     settingsStore?.setCodecMode(it)
                     onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                disconnectAlertEnabled = disconnectAlertEnabled,
+                onDisconnectAlertEnabled = { enabled ->
+                    disconnectAlertEnabled = enabled
+                    settingsStore?.setDisconnectAlertEnabled(enabled)
+                    if (enabled) onRequestNotificationPermission?.invoke()
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                disconnectAlertSound = disconnectAlertSound,
+                onDisconnectAlertSound = { enabled ->
+                    disconnectAlertSound = enabled
+                    settingsStore?.setDisconnectAlertSound(enabled)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                availableNavApps = availableNavApps,
+                preferredNavApp = preferredNavApp,
+                onPreferredNavApp = { app ->
+                    preferredNavApp = app
+                    settingsStore?.setPreferredNavApp(app)
                 },
                 appGroupStatus = appGroupStatus,
                 themeMode = themeMode,
@@ -203,9 +243,29 @@ fun App(
                     wifiEnabled -> " · Wi-Fi"
                     else -> " · USB"
                 },
+                bikeConnection = if (isIos && !profile.requiresUsb) liveBikeConnection else null,
+                guideInitiallyExpanded = !guideSeen,
+                onGuideCollapsed = {
+                    if (!guideSeen) {
+                        guideSeen = true
+                        settingsStore?.setGuideSeen(true)
+                    }
+                },
+                availableNavApps = availableNavApps,
+                preferredNavApp = preferredNavApp,
+                onSelectNavApp = { app ->
+                    preferredNavApp = app
+                    settingsStore?.setPreferredNavApp(app)
+                },
+                onOpenNavApp = onOpenNavApp,
                 update = update,
                 onOpenSettings = { showSettings = true },
                 onStart = {
+                    if (!guideSeen) {
+                        guideSeen = true
+                        settingsStore?.setGuideSeen(true)
+                    }
+                    if (disconnectAlertEnabled) onRequestNotificationPermission?.invoke()
                     if (acknowledged) controller.start(currentMirrorSettings())
                     else showDisclaimer = true
                 },
@@ -216,9 +276,9 @@ fun App(
                 dashReady = dashEnabled,
                 onStartDash = {
                     if (dashAppPackage == null) {
-                        dashStartError = "Select an app to display in Settings before starting Virtual Display."
+                        dashStartError = "Elige una app en Ajustes antes de iniciar la pantalla virtual."
                     } else if (dashApps.none { it.packageName == dashAppPackage }) {
-                        dashStartError = "The selected app is unavailable. Choose another app in Settings."
+                        dashStartError = "La app seleccionada no está disponible. Elige otra en Ajustes."
                     } else {
                         dashStartError = null
                         onStartDash?.invoke(currentMirrorSettings())
@@ -232,7 +292,9 @@ fun App(
             ExperimentalDialog(onDismiss = {
                 showDisclaimer = false
                 acknowledged = true
+                guideSeen = true
                 settingsStore?.setDisclaimerAcknowledged(true)
+                settingsStore?.setGuideSeen(true)
                 controller.start(currentMirrorSettings())
             })
         } else if (update != null && !updateDismissed) {
