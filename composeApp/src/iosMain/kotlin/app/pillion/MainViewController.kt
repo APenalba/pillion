@@ -5,22 +5,23 @@ import app.pillion.core.MirrorController
 import app.pillion.core.PreviewController
 import app.pillion.core.UnsupportedController
 import app.pillion.core.headunit.registerBuiltInHeadUnits
+import app.pillion.ios.BroadcastMirrorController
 import app.pillion.ios.IosSettingsStore
 import app.pillion.ui.App
 import platform.UIKit.UIViewController
 
 /**
  * iOS entry point. The Swift shell builds the platform controllers — NaviLite over the ReplayKit
- * broadcast extension, and SDL over a native `SDLManager` CarWindow — and hands both in. Here we register
- * the head units and expose a per-bike factory ([app.pillion.ui.App] picks by [requiresUsb][app.pillion
- * .core.headunit.HeadUnitProfile.requiresUsb]); the shared Compose UI is identical to Android.
+ * broadcast extension, and SDL over a native `SDLManager` CarWindow — and hands both in.
  */
 fun MainViewController(
-    naviliteController: MirrorController,
+    naviliteController: BroadcastMirrorController,
     sdlController: MirrorController?,
-    onShareDebugLog: (() -> Unit)? = null,
+    appGroupStatus: String?,
+    onShareDebugLog: (() -> Unit)?,
 ): UIViewController {
     registerBuiltInHeadUnits()
+    val store = IosSettingsStore()
     return ComposeUIViewController {
         App(
             controllerFor = { profile ->
@@ -31,8 +32,11 @@ fun MainViewController(
                 }
             },
             updateChecker = null,
-            settingsStore = IosSettingsStore(),
+            settingsStore = store,
             onShareLogs = onShareDebugLog,
+            isIos = true,
+            appGroupStatus = appGroupStatus,
+            onStreamingSettingsChanged = { settings -> naviliteController.syncSettings(settings) },
         )
     }
 }
@@ -45,6 +49,7 @@ fun MainViewControllerPreview(): UIViewController {
             controllerFor = { PreviewController() },
             updateChecker = null,
             settingsStore = IosSettingsStore(),
+            isIos = true,
         )
     }
 }

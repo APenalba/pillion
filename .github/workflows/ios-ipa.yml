@@ -1,0 +1,137 @@
+name: iOS Optimized IPA
+
+on:
+  push:
+    branches: [main, "ios/**"]
+    tags: ["ios-v*"]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Xcode build configuration"
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+      publish_release:
+        description: "Publish Pillion.ipa to a GitHub Pre-release on this repo"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (defaults to ios-v0.3.0-opt-<short-sha>)"
+        type: string
+        default: ""
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  swift-test-and-bench:
+    name: Swift Tests & JPEG Benchmark
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run PillionCore unit tests & deterministic MT-07 link simulator
+        run: swift test --package-path iosApp/PillionCore
+
+      - name: Run Release JPEG & pipeline benchmark (strict CCU audit gate)
+        run: |
+          swift run -c release --package-path iosApp/PillionCore PillionBench \
+            --out bench-out --iterations 120 --check
+          cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillion-ios-benchmark
+          path: bench-out
+          if-no-files-found: error
+
+  build-ipa:
+    name: Build Sideloadable Pillion.ipa
+    needs: swift-test-and-bench
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Kotlin/Native toolchain & SPM packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.konan
+            iosApp/build/spm-cache
+          key: ${{ runner.os }}-ios-kn-spm-${{ hashFiles('gradle/libs.versions.toml', 'iosApp/project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-kn-spm-
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Pre-build Kotlin/Native iOS framework & Compose resources
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          ./gradlew ":composeApp:link${BUILD_CONFIG}FrameworkIosArm64" ":composeApp:assembleIosArm64MainResources" --stacktrace
+
+      - name: Build verified sideloadable Pillion.ipa
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          chmod +x iosApp/build-ipa.sh
+          bash iosApp/build-ipa.sh "$BUILD_CONFIG"
+          {
+            echo "## Pillion.ipa Build Summary ($BUILD_CONFIG)"
+            echo "- File: \`iosApp/Pillion.ipa\` ($(du -h iosApp/Pillion.ipa | cut -f1))"
+            echo "- Extension files: $(unzip -l iosApp/Pillion.ipa | grep -c '\.appex/')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pillion.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillion-ios-ipa
+          path: iosApp/Pillion.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Pre-release on this fork
+        if: startsWith(github.ref, 'refs/tags/ios-v') || inputs.publish_release == true
+        env:
+          RAW_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/ios-v* ]]; then
+            TAG="$REF_NAME"
+          elif [ -n "$RAW_TAG" ]; then
+            TAG="$RAW_TAG"
+          else
+            TAG="ios-opt-${SHORT_SHA:0:7}"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Publishing pre-release $TAG"
+
+      - name: Attach Pillion.ipa to GitHub Pre-release
+        if: startsWith(github.ref, 'refs/tags/ios-v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Pillion iOS Optimized (${{ env.RELEASE_TAG }})"
+          prerelease: true
+          files: iosApp/Pillion.ipa
+          generate_release_notes: true

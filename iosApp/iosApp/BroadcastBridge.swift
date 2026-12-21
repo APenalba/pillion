@@ -1,21 +1,25 @@
 import SwiftUI
 import ReplayKit
 import ComposeApp
+import PillionCore
 
 /// Connects the shared Compose UI to iOS screen broadcasting:
-/// - the Pillion "Start mirroring" button → triggers the system broadcast picker,
-/// - the extension's broadcast start/stop Darwin notifications → the shared `MirrorState`.
+/// - "Start mirroring" button -> triggers the system broadcast picker,
+/// - live Settings changes -> atomically synced to `PillionBroadcast` via App Group + Darwin ping,
+/// - extension broadcast start/stop/stats Darwin notifications -> shared `MirrorState` with LIVE FPS!
 final class BroadcastBridge: ObservableObject {
     let controller: BroadcastMirrorController        // NaviLite (Bluetooth / MFi via ReplayKit)
-    let sdlController: SdlBroadcastController         // SDL (USB / iAP2)
+    let sdlController: SdlBroadcastController        // SDL (USB / iAP2)
     private let sdlSession: SdlSession
     private weak var picker: RPSystemBroadcastPickerView?
+    private var foregroundObserver: NSObjectProtocol?
+    private var lastSettingsWriteAt: TimeInterval = 0
+    private var pendingSettingsWork: DispatchWorkItem?
+    private var activeBroadcast = false
 
     init() {
         controller = BroadcastMirrorController()
         sdlController = SdlBroadcastController()
-        // Build the SDL session first, then connect the Kotlin controller's state in (the closure has to
-        // be assigned after sdlController exists), and route start/stop from the UI down to the session.
         let sdlController = self.sdlController
         sdlSession = SdlSession(onState: { state in
             DispatchQueue.main.async {
@@ -29,23 +33,52 @@ final class BroadcastBridge: ObservableObject {
         })
         controller.appGroup = AppGroup.id
         controller.onToggle = { [weak self] in self?.triggerPicker() }
+        controller.onSettingsChanged = { [weak self] cfg in
+            self?.syncSettingsToExtension(cfg)
+        }
         self.sdlController.onStart = { [weak self] in self?.sdlSession.start() }
         self.sdlController.onStop = { [weak self] in self?.sdlSession.stop() }
-        observeBroadcastState()
+
+        observeBroadcastSignals()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshStatsFromExtension()
+        }
+        // Hydrate immediately in case broadcast was started from iOS Control Center.
+        refreshStatsFromExtension()
+    }
+
+    deinit {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterRemoveEveryObserver(center, me)
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func makeViewController() -> UIViewController {
-        MainViewControllerKt.MainViewController(naviliteController: controller, sdlController: sdlController) {
-            DebugLogShare.present()
+        let groupStatus: String
+        if let id = AppGroup.id {
+            groupStatus = "Active (\(id))"
+        } else {
+            groupStatus = "Unavailable — settings/live FPS limited (tried \(AppGroup.candidates.prefix(2).joined(separator: ", ")))"
         }
+        return MainViewControllerKt.MainViewController(
+            naviliteController: controller,
+            sdlController: sdlController,
+            appGroupStatus: groupStatus,
+            onShareDebugLog: { DebugLogShare.present() }
+        )
     }
 
     /// Called by `BroadcastPickerHost` once the (hidden) picker view exists.
     func register(_ picker: RPSystemBroadcastPickerView) { self.picker = picker }
 
     private func triggerPicker() {
-        // RPSystemBroadcastPickerView has no programmatic trigger, so tap its embedded button.
-        // Its view tree differs across iOS versions, so search recursively.
         guard let picker = picker, let button = Self.firstButton(in: picker) else { return }
         button.sendActions(for: .touchUpInside)
     }
@@ -56,17 +89,95 @@ final class BroadcastBridge: ObservableObject {
         return nil
     }
 
-    private func observeBroadcastState() {
+    private func syncSettingsToExtension(_ cfg: IosStreamConfig) {
+        let snap = BroadcastSettingsSnapshot(
+            maxFps: Int(cfg.maxFps),
+            quality: Int(cfg.quality),
+            preset: StreamPreset(rawValue: cfg.preset) ?? .balanced,
+            layout: ScaleLayout(rawValue: cfg.layout) ?? .fill,
+            codec: CodecPreference(rawValue: cfg.codec) ?? .auto
+        )
+        // Debounce rapid slider drags slightly (80 ms) while still flushing immediately on first edit.
+        pendingSettingsWork?.cancel()
+        let now = Date().timeIntervalSince1970
+        let work = DispatchWorkItem { [weak self] in
+            snap.write(to: AppGroup.container)
+            Self.postDarwin("app.pillion.settings.changed")
+            self?.lastSettingsWriteAt = Date().timeIntervalSince1970
+        }
+        pendingSettingsWork = work
+        if now - lastSettingsWriteAt > 0.08 {
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        }
+    }
+
+    private static func postDarwin(_ name: String) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(name as CFString), nil, nil, true
+        )
+    }
+
+    private func observeBroadcastSignals() {
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let me = Unmanaged.passUnretained(self).toOpaque()
         let callback: CFNotificationCallback = { _, observer, name, _, _ in
             guard let observer = observer, let name = name else { return }
             let bridge = Unmanaged<BroadcastBridge>.fromOpaque(observer).takeUnretainedValue()
-            let active = (name.rawValue as String) == "app.pillion.broadcast.started"
-            DispatchQueue.main.async { bridge.controller.setActive(active: active) }
+            let signal = name.rawValue as String
+            DispatchQueue.main.async {
+                switch signal {
+                case "app.pillion.broadcast.started":
+                    bridge.activeBroadcast = true
+                    bridge.controller.setActive(active: true)
+                    bridge.refreshStatsFromExtension()
+                case "app.pillion.broadcast.stopped":
+                    bridge.activeBroadcast = false
+                    bridge.controller.setActive(active: false)
+                case "app.pillion.broadcast.stats":
+                    bridge.refreshStatsFromExtension()
+                default:
+                    break
+                }
+            }
         }
-        for name in ["app.pillion.broadcast.started", "app.pillion.broadcast.stopped"] {
+        for name in ["app.pillion.broadcast.started", "app.pillion.broadcast.stopped", "app.pillion.broadcast.stats"] {
             CFNotificationCenterAddObserver(center, me, callback, name as CFString, nil, .deliverImmediately)
+        }
+    }
+
+    private func refreshStatsFromExtension() {
+        guard let snap = BroadcastStatsSnapshot.read(from: AppGroup.container) else {
+            if activeBroadcast { controller.setActive(active: true) }
+            return
+        }
+        let age = Date().timeIntervalSince1970 - snap.ts
+        guard age < 6.0 else {
+            if activeBroadcast { controller.setActive(active: true) }
+            return
+        }
+        switch snap.phase {
+        case .idle:
+            activeBroadcast = false
+            controller.setActive(active: false)
+        case .waiting, .connecting, .reconnecting:
+            activeBroadcast = true
+            controller.setConnecting()
+        case .streaming, .paused:
+            activeBroadcast = true
+            controller.updateStats(
+                fps: snap.fps,
+                kbPerFrame: Int32(snap.kbPerFrame.rounded()),
+                linkKBps: snap.linkKBps,
+                ackMs: Int32(snap.ackMs),
+                effectiveQuality: Int32(snap.effectiveQuality),
+                codecLabel: snap.phase == .paused ? "\(snap.codec) · paused" : snap.codec
+            )
+        case .error:
+            activeBroadcast = true
+            controller.setError(message: snap.error ?? "Connection error")
         }
     }
 }

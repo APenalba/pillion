@@ -55,11 +55,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pillion.core.AppInfo
+import app.pillion.core.CodecMode
 import app.pillion.core.DashDpi
 import app.pillion.core.DashMargins
 import app.pillion.core.DashMarginColor
 import app.pillion.core.DashApp
 import app.pillion.core.DashResolution
+import app.pillion.core.ScaleLayoutMode
+import app.pillion.core.StreamPreset
 import app.pillion.core.ThemeMode
 import app.pillion.core.UpdateInfo
 import app.pillion.resources.Res
@@ -74,6 +77,14 @@ internal fun SettingsScreen(
     onQuality: (Int) -> Unit,
     maxFps: Int,
     onMaxFps: (Int) -> Unit,
+    iosTuningEnabled: Boolean = false,
+    streamPreset: StreamPreset = StreamPreset.Balanced,
+    onStreamPreset: (StreamPreset) -> Unit = {},
+    scaleLayout: ScaleLayoutMode = ScaleLayoutMode.Fill,
+    onScaleLayout: (ScaleLayoutMode) -> Unit = {},
+    codecMode: CodecMode = CodecMode.Auto,
+    onCodecMode: (CodecMode) -> Unit = {},
+    appGroupStatus: String? = null,
     themeMode: ThemeMode,
     onThemeMode: (ThemeMode) -> Unit,
     dashSupported: Boolean = false,
@@ -258,15 +269,82 @@ internal fun SettingsScreen(
         SettingsGroup {
             SettingSlider("Image quality", "$quality", quality.toFloat(), 10f, 80f) { onQuality(it.roundToInt()) }
             GroupDivider()
-            SettingSlider("Max frame rate", "$maxFps fps", maxFps.toFloat(), 1f, 15f, steps = 13) { onMaxFps(it.roundToInt()) }
+            SettingSlider("Max frame rate", "$maxFps fps", maxFps.toFloat(), 5f, 30f, steps = 24) { onMaxFps(it.roundToInt()) }
         }
         Text(
-            "Higher quality looks sharper but makes the picture less smooth. The FPS cap " +
-                "saves battery and reduces heat.",
+            "Higher quality looks sharper but uses more Bluetooth bandwidth. Changes apply live on iOS.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
         )
+
+        if (iosTuningEnabled) {
+            Spacer(Modifier.height(24.dp))
+            SectionHeader("iOS Performance Tuning")
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text("Streaming mode", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(6.dp))
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        val presets = StreamPreset.entries
+                        presets.forEachIndexed { idx, preset ->
+                            SegmentedButton(
+                                selected = streamPreset == preset,
+                                onClick = { onStreamPreset(preset) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, presets.size),
+                            ) { Text(preset.label, maxLines = 1) }
+                        }
+                    }
+                }
+                GroupDivider()
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text("Screen framing", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(6.dp))
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        val layouts = ScaleLayoutMode.entries
+                        layouts.forEachIndexed { idx, layout ->
+                            SegmentedButton(
+                                selected = scaleLayout == layout,
+                                onClick = { onScaleLayout(layout) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, layouts.size),
+                            ) { Text(layout.label, maxLines = 1) }
+                        }
+                    }
+                }
+                GroupDivider()
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text("JPEG encoder", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(6.dp))
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        val modes = CodecMode.entries
+                        modes.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = codecMode == mode,
+                                onClick = { onCodecMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                            ) { Text(mode.label, maxLines = 1) }
+                        }
+                    }
+                }
+                if (appGroupStatus != null) {
+                    GroupDivider()
+                    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                        Text("Extension link (App Group)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            appGroupStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            Text(
+                "Auto Turbo uses navigation-tuned quantization + optimized Huffman (~60% smaller frames at equal text sharpness) and falls back automatically if the dash rejects it. Fill 2:1 removes black bars and enlarges map labels.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, top = 8.dp, end = 6.dp),
+            )
+        }
 
         if (dashSupported) {
             Spacer(Modifier.height(24.dp))

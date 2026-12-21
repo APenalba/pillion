@@ -18,10 +18,13 @@ import app.pillion.core.DashAppCatalog
 import app.pillion.core.DashResolution
 import app.pillion.core.MirrorController
 import app.pillion.core.CastMode
+import app.pillion.core.CodecMode
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import app.pillion.core.MirrorSettings
+import app.pillion.core.ScaleLayoutMode
 import app.pillion.core.SettingsStore
+import app.pillion.core.StreamPreset
 import app.pillion.core.ThemeMode
 import app.pillion.core.UpdateChecker
 import app.pillion.core.UpdateInfo
@@ -49,6 +52,9 @@ fun App(
     castMode: StateFlow<CastMode> = MutableStateFlow(CastMode.NONE),
     onShareLogs: (() -> Unit)? = null,
     wifiLink: WifiLink? = null,
+    isIos: Boolean = false,
+    appGroupStatus: String? = null,
+    onStreamingSettingsChanged: ((MirrorSettings) -> Unit)? = null,
 ) {
     var themeMode by remember { mutableStateOf(settingsStore?.themeMode() ?: ThemeMode.SYSTEM) }
     PillionTheme(themeMode) {
@@ -69,8 +75,11 @@ fun App(
         val controller = remember(profile.id) { controllerFor(profile) }
         val state by controller.state.collectAsState()
         val activeMode by castMode.collectAsState()
-        var quality by rememberSaveable { mutableStateOf(40) }
-        var maxFps by rememberSaveable { mutableStateOf(15) }
+        var quality by rememberSaveable { mutableStateOf(settingsStore?.quality() ?: 40) }
+        var maxFps by rememberSaveable { mutableStateOf(settingsStore?.maxFps() ?: 15) }
+        var streamPreset by remember { mutableStateOf(settingsStore?.streamPreset() ?: StreamPreset.Balanced) }
+        var scaleLayout by remember { mutableStateOf(settingsStore?.scaleLayout() ?: ScaleLayoutMode.Fill) }
+        var codecMode by remember { mutableStateOf(settingsStore?.codecMode() ?: CodecMode.Auto) }
         var showSettings by rememberSaveable { mutableStateOf(false) }
         var showDashOnboarding by rememberSaveable { mutableStateOf(false) }
         var dashEnabled by remember { mutableStateOf(settingsStore?.dashEnabled() ?: false) }
@@ -82,12 +91,28 @@ fun App(
         val dashApps = remember(dashAppCatalog) { dashAppCatalog?.availableApps().orEmpty() }
         var dashStartError by remember { mutableStateOf<String?>(null) }
         var showDisclaimer by rememberSaveable { mutableStateOf(false) }
-        var acknowledged by rememberSaveable { mutableStateOf(false) }
+        var acknowledged by rememberSaveable { mutableStateOf(settingsStore?.disclaimerAcknowledged() ?: false) }
         var update by remember { mutableStateOf<UpdateInfo?>(null) }
         var updateDismissed by rememberSaveable { mutableStateOf(false) }
         val uriHandler = LocalUriHandler.current
         val wifiEnabled = wifiLink?.enabled?.collectAsState()?.value ?: false
         val wifiStatus = wifiLink?.status?.collectAsState()?.value
+
+        fun currentMirrorSettings() = MirrorSettings(
+            quality = quality,
+            maxFps = maxFps,
+            dashResolution = dashResolution,
+            dashDpi = dashDpi,
+            dashMargins = dashMargins,
+            dashMarginColor = dashMarginColor,
+            streamPreset = streamPreset,
+            scaleLayout = scaleLayout,
+            codecMode = codecMode,
+        )
+
+        LaunchedEffect(isIos) {
+            if (isIos) onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+        }
 
         LaunchedEffect(updateChecker) { update = updateChecker?.newerThan(AppInfo.VERSION) }
         BackHandler(enabled = showSettings || showDashOnboarding) {
@@ -108,9 +133,37 @@ fun App(
         } else if (showSettings) {
             SettingsScreen(
                 quality = quality,
-                onQuality = { quality = it },
+                onQuality = {
+                    quality = it
+                    settingsStore?.setQuality(it)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
                 maxFps = maxFps,
-                onMaxFps = { maxFps = it },
+                onMaxFps = {
+                    maxFps = it
+                    settingsStore?.setMaxFps(it)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                iosTuningEnabled = isIos && !profile.requiresUsb,
+                streamPreset = streamPreset,
+                onStreamPreset = {
+                    streamPreset = it
+                    settingsStore?.setStreamPreset(it)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                scaleLayout = scaleLayout,
+                onScaleLayout = {
+                    scaleLayout = it
+                    settingsStore?.setScaleLayout(it)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                codecMode = codecMode,
+                onCodecMode = {
+                    codecMode = it
+                    settingsStore?.setCodecMode(it)
+                    onStreamingSettingsChanged?.invoke(currentMirrorSettings())
+                },
+                appGroupStatus = appGroupStatus,
                 themeMode = themeMode,
                 onThemeMode = { themeMode = it; settingsStore?.setThemeMode(it) },
                 dashSupported = dashSetup != null,
@@ -153,11 +206,12 @@ fun App(
                 update = update,
                 onOpenSettings = { showSettings = true },
                 onStart = {
-                    if (acknowledged) controller.start(MirrorSettings(quality, maxFps, dashResolution))
+                    if (acknowledged) controller.start(currentMirrorSettings())
                     else showDisclaimer = true
                 },
                 onStop = controller::stop,
                 castMode = activeMode,
+                isIos = isIos,
                 showDash = onStartDash != null && !profile.requiresUsb,
                 dashReady = dashEnabled,
                 onStartDash = {
@@ -167,7 +221,7 @@ fun App(
                         dashStartError = "The selected app is unavailable. Choose another app in Settings."
                     } else {
                         dashStartError = null
-                        onStartDash?.invoke(MirrorSettings(quality, maxFps, dashResolution, dashDpi, dashMargins, dashMarginColor))
+                        onStartDash?.invoke(currentMirrorSettings())
                     }
                 },
                 onStopDash = { onStopDash?.invoke() },
@@ -178,7 +232,8 @@ fun App(
             ExperimentalDialog(onDismiss = {
                 showDisclaimer = false
                 acknowledged = true
-                controller.start(MirrorSettings(quality, maxFps, dashResolution))
+                settingsStore?.setDisclaimerAcknowledged(true)
+                controller.start(currentMirrorSettings())
             })
         } else if (update != null && !updateDismissed) {
             UpdateDialog(

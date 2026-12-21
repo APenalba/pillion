@@ -55,6 +55,7 @@ internal fun HomeScreen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     castMode: CastMode = CastMode.NONE,
+    isIos: Boolean = false,
     showDash: Boolean = false,
     dashReady: Boolean = false,
     onStartDash: () -> Unit = {},
@@ -86,7 +87,7 @@ internal fun HomeScreen(
                     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    ConnectGuide()
+                    ConnectGuide(isIos)
                 }
             } else {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -191,10 +192,20 @@ private fun StatusDisplay(state: MirrorState) {
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "mirroring • ${state.kbPerFrame} KB per frame",
+                    buildStreamingSubtitle(state),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
+                if (state.isBroadcast) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Open Waze or Google Maps — it's live on your dash.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
             MirrorState.Broadcasting -> {
                 StatusDot(MaterialTheme.colorScheme.primary)
@@ -229,12 +240,13 @@ private fun StatusDot(color: Color) {
 }
 
 @Composable
-private fun ConnectGuide() {
+private fun ConnectGuide(isIos: Boolean = false) {
     val steps = listOf(
         "Pair your phone with the bike in your Bluetooth settings (one time only).",
         "Mount the phone in landscape and turn on auto-rotate, so the map fills the dash.",
         "On the bike, switch the dash to Navigation mode.",
-        "Tap Start mirroring, then choose \"Entire screen\" and allow capture.",
+        if (isIos) "Tap Start Mirror screen, then choose \"Pillion Mirror\" → Start Broadcast."
+        else "Tap Start mirroring, then choose \"Entire screen\" and allow capture.",
         "Open Waze or Google Maps — it appears on your dash.",
     )
     Column(Modifier.fillMaxWidth()) {
@@ -308,4 +320,13 @@ private fun PrimaryButton(
 private fun formatFps(fps: Double): String {
     val rounded = (fps * 10).toInt()
     return "${rounded / 10}.${rounded % 10}"
+}
+
+private fun buildStreamingSubtitle(state: MirrorState.Streaming): String {
+    val parts = mutableListOf("${state.kbPerFrame} KB/f")
+    state.linkKBps?.let { parts += "${it.toInt()} KB/s" }
+    state.ackMs?.let { parts += "ACK ${it}ms" }
+    state.effectiveQuality?.let { parts += "Q$it" }
+    state.codecLabel?.let { parts += it }
+    return parts.joinToString(" · ")
 }

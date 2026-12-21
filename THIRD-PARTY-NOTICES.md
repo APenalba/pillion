@@ -90,6 +90,20 @@ the corresponding source is always available from the upstream project at
 https://github.com/MuntashirAkon/spake2-java (source offer), and LGPL-3.0
 license terms at https://www.gnu.org/licenses/lgpl-3.0.html.
 
+## libjpeg-turbo — 2.1.5.1 (vendored compressor subset for iOS `PillionCore/CJPEGTurbo`)
+
+This software is based in part on the work of the Independent JPEG Group.
+
+libjpeg-turbo is distributed under the IJG License and the Modified (3-clause)
+BSD License. The unmodified `LICENSE.md` and `README.ijg` files are retained
+alongside the vendored compressor sources in
+`iosApp/PillionCore/Sources/CJPEGTurbo/`.
+
+Copyright (C) 2009-2023 D. R. Commander. All Rights Reserved.
+Copyright (C) 1991-2020 Thomas G. Lane, Guido Vollbeding. All Rights Reserved.
+
+Project: https://github.com/libjpeg-turbo/libjpeg-turbo
+
 ## General notices
 
 - The Apache-2.0 licensed components above are provided by their respective

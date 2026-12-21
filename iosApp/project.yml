@@ -9,10 +9,20 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Automatic
+    ENABLE_BITCODE: NO
+    ARCHS: arm64
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      GCC_OPTIMIZATION_LEVEL: fast
+      DEBUG_INFORMATION_FORMAT: dwarf
 packages:
   SmartDeviceLink:
     url: https://github.com/smartdevicelink/sdl_ios
     from: "7.6.1"
+  PillionCore:
+    path: PillionCore
 targets:
   iosApp:
     type: application
@@ -34,6 +44,8 @@ targets:
         embed: true
       - package: SmartDeviceLink
         product: SmartDeviceLink
+      - package: PillionCore
+        product: PillionCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.pillion.dev
@@ -56,9 +68,6 @@ targets:
           set -e
           export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null)}"
           cd "$SRCROOT/.."
-          # Build the static framework for the right K/N target, then copy it where Xcode links it.
-          # (Explicit copy instead of embedAndSignAppleFrameworkForXcode, which silently skips when
-          # Xcode's env doesn't match its expectations.)
           CONFIG_LC=$(echo "$CONFIGURATION" | tr '[:upper:]' '[:lower:]')
           CONFIG_CAP=$(echo "$CONFIG_LC" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
           if [ "$PLATFORM_NAME" = "iphonesimulator" ]; then
@@ -78,15 +87,9 @@ targets:
           set -e
           export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null)}"
           cd "$SRCROOT/.."
-          # embedAndSignAppleFrameworkForXcode normally copies these; since we link the framework
-          # ourselves, sync the Compose resources too. The runtime reads from
-          # <bundle>/compose-resources/composeResources/<package>/... (CMP 1.7).
           if [ "$PLATFORM_NAME" = "iphonesimulator" ]; then KN_TARGET="IosSimulatorArm64"; else KN_TARGET="IosArm64"; fi
           ./gradlew ":composeApp:assemble${KN_TARGET}MainResources"
           KN_LC=$(echo "$KN_TARGET" | awk '{print tolower(substr($0,1,1)) substr($0,2)}')
-          # CMP's resource output dir drifts across plugin versions (aggregated-resources/<tgt> →
-          # assembledResources/<tgt>Main); match either so app_icon & co. actually land in the bundle.
-          # Without this the copy silently no-ops and painterResource() crashes at runtime (Settings).
           SRC=$(find composeApp/build -type d \( -path "*/${KN_LC}Main/composeResources" -o -path "*/${KN_LC}/composeResources" \) | head -1)
           DEST="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/compose-resources"
           if [ -n "$SRC" ]; then
@@ -112,6 +115,9 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.app.pillion
+    dependencies:
+      - package: PillionCore
+        product: PillionCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.pillion.dev.broadcast

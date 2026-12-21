@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Build a sideloadable, UNSIGNED .ipa of Pillion (app + broadcast extension) for distribution
-# *without* the App Store. Users install it with AltStore / SideStore / Sideloadly / TrollStore,
-# which re-sign it with their own (free) Apple ID on device — so we ship it unsigned on purpose.
+# Build a sideloadable, ad-hoc inside-out signed .ipa of Pillion (app + broadcast extension) for
+# distribution *without* the App Store. Users install it with SideStore / AltStore / Sideloadly /
+# TrollStore, which re-sign it with their own Apple ID on device.
 #
 # Usage:  ./build-ipa.sh [Debug|Release]   (default Release)
 #
@@ -11,6 +11,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 CONFIG="${1:-Release}"
 DD="build/ipa"
+SPM_CACHE="build/spm-cache"
+
+# Assert app & extension Info.plist versions match (mismatch silently breaks the broadcast picker).
+APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' iosApp/Info.plist)
+EXT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Extension/Info.plist)
+APP_BLD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' iosApp/Info.plist)
+EXT_BLD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Extension/Info.plist)
+if [ "$APP_VER" != "$EXT_VER" ] || [ "$APP_BLD" != "$EXT_BLD" ]; then
+  echo "error: version mismatch between iosApp ($APP_VER/$APP_BLD) and Extension ($EXT_VER/$EXT_BLD)" >&2
+  exit 1
+fi
 
 # CI / fresh clone: project.yml references the gitignored Signing.xcconfig, which xcodegen requires to
 # exist. The IPA is built unsigned (CODE_SIGNING_ALLOWED=NO) then ad-hoc signed, so a no-signing stub is
@@ -21,7 +32,9 @@ xcodegen generate >/dev/null
 rm -rf "$DD" Payload Pillion.ipa
 
 xcodebuild -project iosApp.xcodeproj -scheme iosApp -configuration "$CONFIG" \
-  -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath "$DD" \
+  -clonedSourcePackagesDirPath "$SPM_CACHE" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   build
 
@@ -31,23 +44,48 @@ APP=$(find "$DD/Build/Products" -maxdepth 2 -name 'iosApp.app' | head -1)
 mkdir -p Payload
 cp -R "$APP" Payload/
 
-# Ad-hoc sign inside-out (extension first, then app) so the IPA ships with a COMPLETE, well-formed
-# nested signature structure: the app's CodeResources seals the appex's cdhash, and every Mach-O has a
-# real signature slot. Re-signers (Sideloadly/AltStore) then just *replace* that structure with the
-# user's Apple ID — a `codesign --force` over an existing signature is reliable. Shipping fully unsigned
-# instead forces the re-signer to *synthesize* the nested appex seal from nothing, which Sideloadly does
-# wrong → the appex's on-disk pages don't match its seal → the kernel SIGKILLs it at launch with
-# "CODESIGNING / Invalid Page" (the broadcast extension dies instantly, dash stays blank).
-# Embed the App Group entitlement in the ad-hoc signature (CODE_SIGNING_ALLOWED=NO strips it otherwise).
-# The re-signer (SideStore/AltStore) reads these to know which capabilities/groups to register on the
-# user's free Apple ID — without them the extension + app share NO container and the SDL flag / log never
-# cross. SideStore may still rewrite the group id; both sides read the granted id dynamically at runtime.
 PAYAPP="Payload/iosApp.app"
+
+# Strip non-global symbols in Release builds BEFORE codesigning to shrink the IPA and speed up
+# SideStore/AltStore on-device re-signing.
+if [ "$CONFIG" = "Release" ]; then
+  strip -x "$PAYAPP/iosApp" 2>/dev/null || true
+  find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r -d '' appex; do
+    BIN=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$appex/Info.plist" 2>/dev/null || true)
+    [ -n "$BIN" ] && [ -f "$appex/$BIN" ] && strip -x "$appex/$BIN" 2>/dev/null || true
+  done
+fi
+
+# Ad-hoc sign inside-out (embedded frameworks -> appex -> app) WITH --entitlements so:
+# 1) Every Mach-O has a well-formed nested signature slot (re-signers replace cleanly rather than
+#    synthesizing a broken appex seal that SIGKILLs on launch), and
+# 2) The App Group entitlement survives CODE_SIGNING_ALLOWED=NO so SideStore/AltStore/Sideloadly
+#    know to provision the shared container (live FPS telemetry, settings sync, debug logs).
+if [ -d "$PAYAPP/Frameworks" ]; then
+  find "$PAYAPP/Frameworks" \( -name '*.framework' -o -name '*.dylib' \) -print0 2>/dev/null | while IFS= read -r -d '' fw; do
+    codesign --force --sign - --timestamp=none "$fw"
+  done
+fi
+
 find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r -d '' appex; do
   codesign --force --sign - --timestamp=none --entitlements Extension/PillionBroadcast.entitlements "$appex"
 done
 codesign --force --sign - --timestamp=none --entitlements iosApp/iosApp.entitlements "$PAYAPP"
-echo "ad-hoc signed (inside-out): $(codesign -dv "$PAYAPP" 2>&1 | grep -c 'Signature=adhoc') adhoc seal on app"
+
+# Verify signature integrity & embedded App Group entitlements on BOTH app and extension.
+codesign --verify --deep --strict "$PAYAPP"
+codesign -d --entitlements - --xml "$PAYAPP" 2>/dev/null | grep -q 'group.app.pillion' \
+  || { echo "error: app missing group.app.pillion entitlement" >&2; exit 1; }
+find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r -d '' appex; do
+  codesign -d --entitlements - --xml "$appex" 2>/dev/null | grep -q 'group.app.pillion' \
+    || { echo "error: $appex missing group.app.pillion entitlement" >&2; exit 1; }
+done
+
+[ -d "$PAYAPP/compose-resources/composeResources" ] \
+  || { echo "error: Compose resources missing from app bundle" >&2; exit 1; }
+
+echo "verified inside-out ad-hoc signature + App Group entitlements on app & extension"
+lipo -info "$PAYAPP/iosApp" 2>/dev/null || true
 
 zip -qry Pillion.ipa Payload
 rm -rf Payload

@@ -63,6 +63,21 @@ class AndroidSettingsStore(context: Context) : SettingsStore {
         prefs.edit().putString(KEY_BIKE, id).apply()
     }
 
+    override fun quality(): Int = prefs.getInt(KEY_QUALITY, 40).coerceIn(10, 80)
+    override fun setQuality(quality: Int) {
+        prefs.edit().putInt(KEY_QUALITY, quality.coerceIn(10, 80)).apply()
+    }
+
+    override fun maxFps(): Int = prefs.getInt(KEY_MAX_FPS, 15).coerceIn(5, 30)
+    override fun setMaxFps(maxFps: Int) {
+        prefs.edit().putInt(KEY_MAX_FPS, maxFps.coerceIn(5, 30)).apply()
+    }
+
+    override fun disclaimerAcknowledged(): Boolean = prefs.getBoolean(KEY_DISCLAIMER, false)
+    override fun setDisclaimerAcknowledged(acknowledged: Boolean) {
+        prefs.edit().putBoolean(KEY_DISCLAIMER, acknowledged).apply()
+    }
+
     private companion object {
         const val KEY_THEME = "theme_mode"
         const val KEY_DASH_ENABLED = "dash_enabled"
@@ -70,5 +85,8 @@ class AndroidSettingsStore(context: Context) : SettingsStore {
         const val KEY_BIKE = "selected_bike_id"
         const val KEY_DASH_APP = "dash_app_package"
         const val KEY_DASH_DPI = "dash_dpi"
+        const val KEY_QUALITY = "stream_quality"
+        const val KEY_MAX_FPS = "stream_max_fps"
+        const val KEY_DISCLAIMER = "disclaimer_acknowledged"
     }
 }
