@@ -15,8 +15,8 @@ settings:
     Release:
       SWIFT_OPTIMIZATION_LEVEL: -O
       SWIFT_COMPILATION_MODE: wholemodule
-      GCC_OPTIMIZATION_LEVEL: fast
-      DEBUG_INFORMATION_FORMAT: dwarf
+      GCC_OPTIMIZATION_LEVEL: 3
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 packages:
   SmartDeviceLink:
     url: https://github.com/smartdevicelink/sdl_ios

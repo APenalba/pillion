@@ -74,10 +74,12 @@ codesign --force --sign - --timestamp=none --entitlements iosApp/iosApp.entitlem
 
 # Verify signature integrity & embedded App Group entitlements on BOTH app and extension.
 codesign --verify --deep --strict "$PAYAPP"
-codesign -d --entitlements - --xml "$PAYAPP" 2>/dev/null | grep -q 'group.app.pillion' \
+APP_ENTS=$(codesign -d --entitlements - --xml "$PAYAPP" 2>/dev/null || true)
+grep -q 'group.app.pillion' <<< "$APP_ENTS" \
   || { echo "error: app missing group.app.pillion entitlement" >&2; exit 1; }
 find "$PAYAPP/PlugIns" -name '*.appex' -print0 2>/dev/null | while IFS= read -r -d '' appex; do
-  codesign -d --entitlements - --xml "$appex" 2>/dev/null | grep -q 'group.app.pillion' \
+  EXT_ENTS=$(codesign -d --entitlements - --xml "$appex" 2>/dev/null || true)
+  grep -q 'group.app.pillion' <<< "$EXT_ENTS" \
     || { echo "error: $appex missing group.app.pillion entitlement" >&2; exit 1; }
 done
 

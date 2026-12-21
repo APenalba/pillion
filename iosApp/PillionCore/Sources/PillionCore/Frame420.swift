@@ -105,23 +105,20 @@ public final class Frame420 {
             previous.y.withUnsafeBufferPointer { prev in
                 guard let a = cur.baseAddress, let b = prev.baseAddress else { return true }
                 let stride = paddedWidth
-                let blocksY = height / 16
-                let blocksX = width / 16
+                let blocksY = (height + 15) / 16
+                let blocksX = (width + 15) / 16
                 for by in 0..<blocksY {
                     let rowBase = by * 16
+                    let rEnd = min(height, rowBase + 16)
                     for bx in 0..<blocksX {
                         let colBase = bx * 16
+                        let cEnd = min(width, colBase + 16)
                         var sad = 0
-                        for r in 0..<16 {
-                            let off = (rowBase + r) * stride + colBase
-                            // Stride by 2 horizontally for 2x faster check (~15us per frame) while
-                            // catching any text, arrow, speed, or map movement reliably.
-                            var c = 0
-                            while c < 16 {
-                                let d0 = Int(a[off + c]) - Int(b[off + c])
-                                let d1 = Int(a[off + c + 1]) - Int(b[off + c + 1])
-                                sad += (d0 < 0 ? -d0 : d0) + (d1 < 0 ? -d1 : d1)
-                                c += 2
+                        for r in rowBase..<rEnd {
+                            let off = r * stride
+                            for c in colBase..<cEnd {
+                                let d = Int(a[off + c]) - Int(b[off + c])
+                                sad += d < 0 ? -d : d
                             }
                         }
                         if sad >= blockSADThreshold { return true }

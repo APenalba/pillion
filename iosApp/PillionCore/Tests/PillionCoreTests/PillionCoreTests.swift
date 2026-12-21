@@ -153,11 +153,19 @@ final class PillionCoreTests: XCTestCase {
             let t = CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y)
                 .concatenating(CGAffineTransform(scaleX: 480.0 / cropRect.width, y: 240.0 / cropRect.height))
             let rendered = ciImg.cropped(to: cropRect).transformed(by: t).cropped(to: CGRect(x: 0, y: 0, width: 480, height: 240))
-            // Flip CI bottom-up coordinates to top-down row order matching Frame420 / JPEG scanlines.
-            let topDown = rendered.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: 240))
+            // Use canonical top-down CGImage created by CIContext as ground-truth reference
+            // (eliminates any ambiguity about render(_:toBitmap:) vertical row order!).
+            guard let cg = ci.createCGImage(rendered, from: CGRect(x: 0, y: 0, width: 480, height: 240)) else {
+                return XCTFail("createCGImage failed")
+            }
             var rgba = [UInt8](repeating: 0, count: 480 * 240 * 4)
             rgba.withUnsafeMutableBytes { raw in
-                ci.render(topDown, toBitmap: raw.baseAddress!, rowBytes: 480 * 4, bounds: CGRect(x: 0, y: 0, width: 480, height: 240), format: .RGBA8, colorSpace: srgb)
+                guard let ctx = CGContext(
+                    data: raw.baseAddress, width: 480, height: 240, bitsPerComponent: 8,
+                    bytesPerRow: 480 * 4, space: srgb,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { return }
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 480, height: 240))
             }
 
             // Sample centers of all 4 quadrants (top-left, top-right, bottom-left, bottom-right)
@@ -249,23 +257,76 @@ final class PillionCoreTests: XCTestCase {
         XCTAssertEqual(ctrl.maxInFlight, 1)
     }
 
+    func testCoreImageFallbackRowOrderMatchesTopDown() {
+        // Create a BGRA CVPixelBuffer (forces CoreImage fallback path) with bright top half & dark bottom half.
+        var pbOpt: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+        CVPixelBufferCreate(kCFAllocatorDefault, 480, 240, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+        let pb = pbOpt!
+        CVPixelBufferLockBaseAddress(pb, [])
+        let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        for r in 0..<240 {
+            let v: UInt8 = r < 120 ? 235 : 30
+            for c in 0..<480 {
+                let off = r * stride + c * 4
+                base[off] = v; base[off + 1] = v; base[off + 2] = v; base[off + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        let ds = FrameDownscaler()
+        let frame = Frame420(width: 480, height: 240)
+        guard case .bgra(let data, let w, let h, let outStride)? = ds.downscale(pb, orientation: .up, layout: .fill, into: frame) else {
+            return XCTFail("expected CoreImage BGRA fallback")
+        }
+        XCTAssertEqual(w, 480); XCTAssertEqual(h, 240)
+        // Row 30 (top half) MUST be bright (~235), Row 210 (bottom half) MUST be dark (~30)!
+        let topVal = Int(data[30 * outStride + 240 * 4])
+        let botVal = Int(data[210 * outStride + 240 * 4])
+        XCTAssertGreaterThan(topVal, 200, "CoreImage fallback output is upside down! top=\(topVal) bot=\(botVal)")
+        XCTAssertLessThan(botVal, 60, "CoreImage fallback output is upside down! top=\(topVal) bot=\(botVal)")
+    }
+
+    func testNonSequenceTwoByteAckFallsBackToFifoSingleFlight() {
+        let ctrl = StreamingController(initialCodec: .auto, now: 0)
+        let s1 = ctrl.allocateSequence() // seq = 1
+        ctrl.onFrameEnqueued(seq: s1, wireBytes: 4000, captureAt: 0, enqueuedAt: 0)
+        ctrl.onFrameStreamAccepted(seq: s1, acceptedAt: 0.04)
+        // Suppose a CCU sends 2 status bytes [0x00, 0x00] that are NOT the echoed sequence!
+        let r = ctrl.onImageAck(payload: [0x00, 0x00], receivedAt: 0.09)
+        XCTAssertEqual(r.matchedFrame?.seq, s1)
+        XCTAssertEqual(ctrl.ackMode, .fifoSingleFlight)
+        XCTAssertEqual(ctrl.maxInFlight, 1)
+    }
+
     func testAutomaticThreeTierCodecFallback() {
-        let ctrl = StreamingController(initialCodec: .auto, now: 0, ackTimeoutSec: 1.0, deadLinkTimeoutSec: 5.0)
+        let ctrl = StreamingController(initialCodec: .auto, now: 0, ackTimeoutSec: 1.0, deadLinkTimeoutSec: 8.0)
         XCTAssertEqual(ctrl.activeCodecTier, .compactTurbo)
 
-        // 2 timeouts on Compact Turbo -> falls back to Standard Turbo
-        ctrl.onFrameEnqueued(seq: ctrl.allocateSequence(), wireBytes: 5000, captureAt: 0, enqueuedAt: 0)
+        // 2 timeouts on accepted Compact Turbo frames -> falls back to Standard Turbo
+        let s1 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s1, wireBytes: 5000, captureAt: 0, enqueuedAt: 0)
+        ctrl.onFrameStreamAccepted(seq: s1, acceptedAt: 0.05)
         XCTAssertNil(ctrl.checkTimeouts(now: 1.1).fellBackToTier)
-        ctrl.onFrameEnqueued(seq: ctrl.allocateSequence(), wireBytes: 5000, captureAt: 1.1, enqueuedAt: 1.1)
+
+        let s2 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s2, wireBytes: 5000, captureAt: 1.1, enqueuedAt: 1.1)
+        ctrl.onFrameStreamAccepted(seq: s2, acceptedAt: 1.15)
         let fb1 = ctrl.checkTimeouts(now: 2.2)
         XCTAssertEqual(fb1.fellBackToTier, .standardTurbo)
         XCTAssertEqual(ctrl.activeCodecTier, .standardTurbo)
         XCTAssertFalse(fb1.linkDead)
 
-        // 2 more timeouts on Standard Turbo -> falls back to Apple ImageIO
-        ctrl.onFrameEnqueued(seq: ctrl.allocateSequence(), wireBytes: 5000, captureAt: 2.2, enqueuedAt: 2.2)
+        // 2 more timeouts on accepted Standard Turbo frames -> falls back to Apple ImageIO
+        let s3 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s3, wireBytes: 5000, captureAt: 2.2, enqueuedAt: 2.2)
+        ctrl.onFrameStreamAccepted(seq: s3, acceptedAt: 2.25)
         XCTAssertNil(ctrl.checkTimeouts(now: 3.3).fellBackToTier)
-        ctrl.onFrameEnqueued(seq: ctrl.allocateSequence(), wireBytes: 5000, captureAt: 3.3, enqueuedAt: 3.3)
+
+        let s4 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s4, wireBytes: 5000, captureAt: 3.3, enqueuedAt: 3.3)
+        ctrl.onFrameStreamAccepted(seq: s4, acceptedAt: 3.35)
         let fb2 = ctrl.checkTimeouts(now: 4.4)
         XCTAssertEqual(fb2.fellBackToTier, .appleImageIO)
         XCTAssertEqual(ctrl.activeCodecTier, .appleImageIO)

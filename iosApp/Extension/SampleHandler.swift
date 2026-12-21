@@ -17,20 +17,6 @@ func extLog(_ s: String) {
 
 /// Broadcast Upload Extension: captures the whole screen system-wide and streams it to the Yamaha
 /// MT-07 / MT-09 / XSR / R9 / XMAX dash over NaviLite (MFi ExternalAccessory iAP2).
-///
-/// Architecture highlights (optimized for iPhone 16 Pro + 50 MB Broadcast Extension Jetsam limit):
-/// - Zero-Metal CPU `vImage` anti-aliased downscaling directly on ReplayKit's 420f/420v planes
-///   (drops peak RAM from ~40 MB to <18 MB and eliminates iOS's single-pass bilinear aliasing).
-/// - Retains AT MOST 1 ReplayKit `CVPixelBuffer` (released immediately after ~1.5 ms downscale,
-///   before JPEG encode or Bluetooth I/O — prevents ReplayKit pool starvation).
-/// - Vendored `libjpeg-turbo` with navigation-tuned flat luma DQT + coarse chroma DQT + optimized
-///   Huffman tables (-64..71% bytes at equal road-label sharpness), with automatic 3-tier hardware
-///   compatibility fallback (`compactTurbo -> standardTurbo -> appleImageIO`).
-/// - Dedicated `.userInitiated` inbound ACK reader thread with 16-bit LE sequence matching (auto
-///   downgrading to single-flight FIFO if a CCU sends short ACKs), true throughput-based byte-budget
-///   control (fixes Issue #32 quality collapse), and zero-copy segmented framing.
-/// - Event-driven `NSCondition` wakeup (zero `usleep(15000)` polling) + 16x16 block SAD dirty-frame
-///   gate + live Settings hot-reload + 1 Hz live telemetry pushed back to the iOS HomeScreen.
 class SampleHandler: RPBroadcastSampleHandler {
     private let stateCond = NSCondition()
     private var running = false
@@ -55,6 +41,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var statEncodedFrames = 0
     private var statLastEffQ = 40
     private var statLastFrameKB = 0.0
+    private var ignoredAckLogCount = 0
 
     // Reusable low-RAM imaging objects owned solely by the sender thread.
     private let downscaler = FrameDownscaler(highQualityResampling: true)
@@ -194,11 +181,8 @@ class SampleHandler: RPBroadcastSampleHandler {
                 let msg = (error as NSError).localizedDescription
                 extLog("PillionExt session err: \(msg)")
                 publishStats(phase: .reconnecting, error: msg)
+                next.close()
             }
-
-            // Graceful drain before closing to avoid CCU stall (Issue #26).
-            next.drainOutput(timeout: 0.20)
-            next.close()
 
             stateCond.lock()
             if activeConn === next { activeConn = nil }
@@ -227,13 +211,16 @@ class SampleHandler: RPBroadcastSampleHandler {
 
         let ccu = NaviLite.partNumber(f.payload)
         let resolvedDash = NaviLite.dashSize(ccuPartNumber: ccu)
+        stateCond.lock()
         dash = resolvedDash
+        stateCond.unlock()
+
         let dw = Int(resolvedDash.width), dh = Int(resolvedDash.height)
         if workFrame.width != dw || workFrame.height != dh {
             workFrame = Frame420(width: dw, height: dh)
             lastSentFrame = Frame420(width: dw, height: dh)
+            hasLastSentFrame = false
         }
-        hasLastSentFrame = false
         extLog("PillionExt: CCU \(ccu) — dash \(dw)x\(dh)")
 
         for (s, p, pl) in NaviLite.setupBurst {
@@ -248,17 +235,15 @@ class SampleHandler: RPBroadcastSampleHandler {
         let now = StreamingController.monotonicNow()
         stateCond.lock()
         let settings = liveSettings
-        controller = StreamingController(initialCodec: settings.codec, now: now, ackTimeoutSec: 1.2, deadLinkTimeoutSec: 5.0)
+        controller = StreamingController(initialCodec: settings.codec, now: now, ackTimeoutSec: 2.0, deadLinkTimeoutSec: 8.0)
         readerDone = false
         statAcks = 0; statAckBytes = 0; statAckMsTotal = 0; statEncodeMsTotal = 0; statEncodedFrames = 0
-        statLastEffQ = settings.quality; statLastFrameKB = 0
+        statLastEffQ = settings.quality; statLastFrameKB = 0; ignoredAckLogCount = 0
         stateCond.unlock()
 
         encoder.reset(maxQuality: settings.quality)
         firstFrameAuditLogged = false
 
-        // Launch dedicated `.userInitiated` inbound reader thread so ACKs are timestamped immediately
-        // upon arrival and dash commands (55/56) are never delayed by encoding or pacing sleeps.
         let readerThread = Thread { [weak self] in
             self?.readerLoop(conn: conn)
         }
@@ -266,9 +251,12 @@ class SampleHandler: RPBroadcastSampleHandler {
         readerThread.qualityOfService = .userInitiated
         readerThread.start()
 
-        pushLoop(conn: conn)
+        let linkDead = pushLoop(conn: conn)
 
-        // Ensure reader exits cleanly before sessionLoop closes/reopens.
+        // Graceful drain BEFORE close when shutting down cleanly (prevents Issue #26 CCU hang).
+        if !linkDead {
+            conn.drainOutput(timeout: 0.20)
+        }
         conn.close()
         stateCond.lock()
         let joinDeadline = Date(timeIntervalSinceNow: 1.5)
@@ -305,32 +293,43 @@ class SampleHandler: RPBroadcastSampleHandler {
                             extLog("PillionExt: ACK mode -> \(controller.ackMode.rawValue) (window=\(controller.maxInFlight), payload=\(frame.payload.count)B)")
                         }
                     } else if let ignored = match.ignoredSeq {
-                        extLog("PillionExt: ignored stale/unknown IMAGE_ACK seq=\(ignored)")
+                        ignoredAckLogCount += 1
+                        if ignoredAckLogCount <= 3 || ignoredAckLogCount % 20 == 0 {
+                            extLog("PillionExt: ignored stale/unknown IMAGE_ACK seq=\(ignored) (total=\(ignoredAckLogCount))")
+                        }
                     }
                     stateCond.broadcast()
                     stateCond.unlock()
-                } else if frame.svc == Int(NaviLite.Service.startContentUpdate)
-                            || frame.svc == Int(NaviLite.Service.stopContentUpdate) {
+                } else {
                     stateCond.lock()
+                    controller.onAnyInboundFrame(receivedAt: arrivedAt)
+                    let isContentCmd = (frame.svc == Int(NaviLite.Service.startContentUpdate)
+                        || frame.svc == Int(NaviLite.Service.stopContentUpdate))
                     let wasPaused = controller.dashPaused
-                    controller.onDashCommand(serviceType: frame.svc, payload: frame.payload)
+                    if isContentCmd {
+                        controller.onDashCommand(serviceType: frame.svc, payload: frame.payload)
+                    }
                     let nowPaused = controller.dashPaused
-                    stateCond.broadcast()
+                    if isContentCmd { stateCond.broadcast() }
                     stateCond.unlock()
-                    if wasPaused != nowPaused {
+                    if isContentCmd && wasPaused != nowPaused {
                         extLog("PillionExt: dash \(nowPaused ? "paused" : "resumed") NAVI_IMAGE (svc \(frame.svc))")
                         publishStats(phase: nowPaused ? .paused : .streaming)
                     }
                 }
             } catch {
-                // Normal 0.5s read timeout lets us check `running` cleanly; only exit on link close.
                 if conn.isClosed || !isRunning() { break }
             }
         }
     }
 
-    private func pushLoop(conn: DashConn) {
+    /// Returns true if exited due to dead link / connection failure, false on clean broadcast stop.
+    private func pushLoop(conn: DashConn) -> Bool {
         var cachedJpeg: Data?
+        // If we already have a captured frame from before a reconnect, re-encode & ship it immediately
+        // so a static screen never leaves the dash blank after reconnect.
+        var needsReencode = hasLastSentFrame
+        var consecutiveAuditFailures = 0
         var nextSendDeadline = StreamingController.monotonicNow()
         var lastShipAt = 0.0
         var lastStatsAt = StreamingController.monotonicNow()
@@ -340,14 +339,17 @@ class SampleHandler: RPBroadcastSampleHandler {
         while true {
             let now = StreamingController.monotonicNow()
 
-            // Hot-reload live settings on Darwin signal OR every 2s fallback.
+            // Hot-reload live settings on Darwin signal OR every 2s fallback (always advance poll timestamp!).
             var reloadNow = false
             stateCond.lock()
-            if settingsDirty || (now - lastSettingsPollAt) >= 2.0 {
-                reloadNow = settingsDirty || AppGroup.container != nil
+            let pollDue = (now - lastSettingsPollAt) >= 2.0
+            if settingsDirty || pollDue {
+                reloadNow = settingsDirty || (pollDue && AppGroup.container != nil)
                 settingsDirty = false
+                if pollDue { lastSettingsPollAt = now }
             }
             stateCond.unlock()
+
             if reloadNow {
                 lastSettingsPollAt = now
                 let updated = BroadcastConfig.liveSettings()
@@ -358,39 +360,53 @@ class SampleHandler: RPBroadcastSampleHandler {
                     liveSettings = updated
                     if updated.codec != oldCodec {
                         controller.updateCodecPreference(updated.codec)
+                        cachedJpeg = nil
+                        if hasLastSentFrame { needsReencode = true }
                     }
                 }
                 stateCond.unlock()
                 if changed {
                     if updated.layout != lastLayout {
                         hasLastSentFrame = false
+                        cachedJpeg = nil
+                        needsReencode = false
                         lastLayout = updated.layout
                     }
                     extLog("PillionExt: live settings updated — fps=\(updated.maxFps) q=\(updated.quality) preset=\(updated.preset.rawValue) layout=\(updated.layout.rawValue) codec=\(updated.codec.rawValue)")
                 }
             }
 
-            // Acquire next eligible action under `stateCond` (event-driven wait — ZERO 15ms polling!).
+            // Event-driven wait under `stateCond` (ZERO 15ms polling!).
             stateCond.lock()
-            if !running || conn.isClosed || readerDone {
+            if !running {
                 stateCond.unlock()
-                return
+                return false
+            }
+            if conn.isClosed || readerDone {
+                stateCond.unlock()
+                return true
             }
 
-            // Check ACK timeouts + automatic 3-tier codec fallback + dead-link watchdog.
             let timeoutRes = controller.checkTimeouts(now: now)
-            if timeoutRes.timedOutFrames > 0 {
+            if timeoutRes.timedOutFrames > 0 || timeoutRes.linkDead {
                 if let fallbackTier = timeoutRes.fellBackToTier {
                     extLog("PillionExt: no ACK on previous codec -> auto-fallback to \(fallbackTier.rawValue)")
                     encoder.reset(maxQuality: liveSettings.quality)
                     firstFrameAuditLogged = false
-                } else {
+                    cachedJpeg = nil
+                    if hasLastSentFrame { needsReencode = true }
+                } else if timeoutRes.resetPreferredTier {
+                    extLog("PillionExt: dash silent across all tiers -> resetting to \(controller.activeCodecTier.rawValue)")
+                    encoder.reset(maxQuality: liveSettings.quality)
+                    cachedJpeg = nil
+                    if hasLastSentFrame { needsReencode = true }
+                } else if timeoutRes.timedOutFrames > 0 {
                     extLog("PillionExt: IMAGE_ACK timeout (consecutive=\(controller.consecutiveTimeouts), est=\(Int(controller.estimatedBps / 1024))KB/s)")
                 }
                 if timeoutRes.linkDead {
                     stateCond.unlock()
-                    extLog("PillionExt: no IMAGE_ACK for \(Int(controller.deadLinkTimeoutSec))s — link dead")
-                    return
+                    extLog("PillionExt: no inbound traffic for \(Int(controller.deadLinkTimeoutSec))s — link dead")
+                    return true
                 }
             }
 
@@ -398,13 +414,13 @@ class SampleHandler: RPBroadcastSampleHandler {
             let sendInterval = 1.0 / Double(max(1, min(settings.maxFps, 30)))
             let canSend = controller.canSendNow
             let hasSlot = (latestSlot != nil)
-            let needKeepAlive = !hasSlot && cachedJpeg != nil && lastShipAt > 0 && (now - lastShipAt) >= 1.0
+            let canReencodeStatic = !hasSlot && needsReencode && hasLastSentFrame
+            let needKeepAlive = !hasSlot && !canReencodeStatic && cachedJpeg != nil && lastShipAt > 0 && (now - lastShipAt) >= 1.0
             let pacingReady = now >= nextSendDeadline
 
-            if !(canSend && pacingReady && (hasSlot || needKeepAlive)) {
-                // Compute exact next wakeup deadline so we sleep zero milliseconds longer than needed.
+            if !(canSend && pacingReady && (hasSlot || canReencodeStatic || needKeepAlive)) {
                 var waitUntilSec = 0.25
-                if canSend && (hasSlot || needKeepAlive) && !pacingReady {
+                if canSend && (hasSlot || canReencodeStatic || needKeepAlive) && !pacingReady {
                     waitUntilSec = max(0.001, nextSendDeadline - now)
                 } else if canSend && !hasSlot && cachedJpeg != nil && lastShipAt > 0 {
                     waitUntilSec = max(0.005, min(0.25, 1.0 - (now - lastShipAt)))
@@ -415,8 +431,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                 continue
             }
 
-            // Take ownership of the single latest pixel buffer slot immediately (releases on scope exit!).
-            let taken = latestSlot
+            var taken = latestSlot
             latestSlot = nil
             let activeTier = controller.activeCodecTier
             let byteBudget = controller.targetByteBudget(preset: settings.preset, targetFps: settings.maxFps)
@@ -434,83 +449,67 @@ class SampleHandler: RPBroadcastSampleHandler {
                         item.pb, orientation: item.orient, layout: settings.layout, into: workFrame
                     )
                 }
-                // `item.pb` is never retained past this line!
+                // Explicitly drop the ReplayKit CVPixelBuffer BEFORE dirty-check, JPEG encode, and I/O!
+                taken = nil
 
                 guard let ds = downscaled else {
-                    // Brief sleep on unexpected downscale failure prevents hot-spinning.
                     Thread.sleep(forTimeInterval: 0.01)
                     continue
                 }
 
-                // 16x16 block SAD dirty-frame gate: skip re-encoding visually identical frames
-                // (refreshing from cached JPEG once/sec keeps the dash fresh with zero queue lag).
+                // 16x16 block SAD dirty-frame gate: skip re-encoding visually identical frames.
                 if case .yuv420(let curYuv) = ds,
                    hasLastSentFrame,
+                   !needsReencode,
                    !curYuv.differs(from: lastSentFrame),
                    (now - lastShipAt) < 1.0 {
                     maybePublishStats(now: StreamingController.monotonicNow(), lastStatsAt: &lastStatsAt)
                     continue
                 }
 
-                guard let encoded = autoreleasepool(invoking: {
-                    encoder.encodeToBudget(
-                        ds,
-                        tier: activeTier,
-                        preset: settings.preset,
-                        maxQuality: settings.quality,
-                        targetBudgetBytes: byteBudget
-                    )
-                }) else {
-                    Thread.sleep(forTimeInterval: 0.01)
+                guard let jpg = encodeAndAudit(
+                    ds: ds, tier: activeTier, settings: settings, byteBudget: byteBudget,
+                    tEnc0: tEnc0, consecutiveAuditFailures: &consecutiveAuditFailures
+                ) else {
                     continue
-                }
-
-                let encMs = (StreamingController.monotonicNow() - tEnc0) * 1000.0
-                let dw = workFrame.width, dh = workFrame.height
-                let auditIssues = JPEGAudit.validate(encoded.data, width: dw, height: dh)
-                let finalJpg: Data
-                if auditIssues.isEmpty {
-                    finalJpg = encoded.data
-                } else if let stripped = JPEGAudit.strip(encoded.data),
-                          JPEGAudit.validate(stripped, width: dw, height: dh).isEmpty {
-                    finalJpg = stripped
-                } else {
-                    extLog("PillionExt: JPEG audit failed (\(auditIssues.joined(separator: ", "))) — skipping frame")
-                    continue
-                }
-
-                if !firstFrameAuditLogged {
-                    firstFrameAuditLogged = true
-                    extLog("PillionExt: first \(activeTier.shortLabel) frame — \(JPEGAudit.describeSegments(finalJpg)) (\(String(format: "%.1f", encMs))ms)")
                 }
 
                 if case .yuv420(let curYuv) = ds {
                     lastSentFrame.copy(from: curYuv)
                     hasLastSentFrame = true
                 }
-                cachedJpeg = finalJpg
-                jpegToShip = finalJpg
-
-                stateCond.lock()
-                statEncodeMsTotal += encMs
-                statEncodedFrames += 1
-                statLastEffQ = encoded.effectiveQuality
-                statLastFrameKB = Double(finalJpg.count) / 1024.0
-                stateCond.unlock()
+                needsReencode = false
+                cachedJpeg = jpg
+                jpegToShip = jpg
+            } else if needsReencode && hasLastSentFrame {
+                // Re-encode the retained tiny 480x240 YUV420 frame under the newly selected/fallback tier.
+                captureTs = now
+                let tEnc0 = StreamingController.monotonicNow()
+                guard let jpg = encodeAndAudit(
+                    ds: .yuv420(lastSentFrame), tier: activeTier, settings: settings, byteBudget: byteBudget,
+                    tEnc0: tEnc0, consecutiveAuditFailures: &consecutiveAuditFailures
+                ) else {
+                    continue
+                }
+                needsReencode = false
+                cachedJpeg = jpg
+                jpegToShip = jpg
             } else if let cached = cachedJpeg {
-                // Static-screen 1 Hz keep-alive: zero re-encode, zero retained CVPixelBuffer!
                 captureTs = now
                 jpegToShip = cached
             } else {
                 continue
             }
 
-            // Enqueue zero-copy segmented NaviLite frame and track exact stream-acceptance timestamp.
             let enqueuedAt = StreamingController.monotonicNow()
             stateCond.lock()
-            if !running || conn.isClosed {
+            if !running {
                 stateCond.unlock()
-                return
+                return false
+            }
+            if conn.isClosed {
+                stateCond.unlock()
+                return true
             }
             let seq = controller.allocateSequence()
             let segments = NaviLite.imageFrameSegments(imageType: 3, seq: seq, jpeg: jpegToShip)
@@ -527,13 +526,76 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
 
             lastShipAt = enqueuedAt
-            // Absolute monotonic pacing: never add encode time to sendInterval, and never burst
-            // old catch-up frames after a static pause.
             let advanced = nextSendDeadline + sendInterval
             nextSendDeadline = advanced < enqueuedAt ? (enqueuedAt + sendInterval) : advanced
 
             maybePublishStats(now: StreamingController.monotonicNow(), lastStatsAt: &lastStatsAt)
         }
+    }
+
+    private func encodeAndAudit(
+        ds: DownscaledFrame,
+        tier: ActiveCodecTier,
+        settings: BroadcastSettingsSnapshot,
+        byteBudget: Int,
+        tEnc0: Double,
+        consecutiveAuditFailures: inout Int
+    ) -> Data? {
+        guard let encoded = autoreleasepool(invoking: {
+            encoder.encodeToBudget(
+                ds,
+                tier: tier,
+                preset: settings.preset,
+                maxQuality: settings.quality,
+                targetBudgetBytes: byteBudget
+            )
+        }) else {
+            Thread.sleep(forTimeInterval: 0.01)
+            return nil
+        }
+
+        let encMs = (StreamingController.monotonicNow() - tEnc0) * 1000.0
+        let dw = workFrame.width, dh = workFrame.height
+        let auditIssues = JPEGAudit.validate(encoded.data, width: dw, height: dh)
+        let finalJpg: Data
+        if auditIssues.isEmpty {
+            finalJpg = encoded.data
+            consecutiveAuditFailures = 0
+        } else if let stripped = JPEGAudit.strip(encoded.data),
+                  JPEGAudit.validate(stripped, width: dw, height: dh).isEmpty {
+            finalJpg = stripped
+            consecutiveAuditFailures = 0
+        } else {
+            consecutiveAuditFailures += 1
+            if consecutiveAuditFailures == 1 {
+                extLog("PillionExt: JPEG audit failed on \(tier.shortLabel) (\(auditIssues.joined(separator: ", ")))")
+            } else if consecutiveAuditFailures >= 3 {
+                stateCond.lock()
+                let next = controller.forceFallbackAfterAuditFailure()
+                stateCond.unlock()
+                if let next = next {
+                    extLog("PillionExt: 3 consecutive audit failures -> switching codec to \(next.rawValue)")
+                    encoder.reset(maxQuality: settings.quality)
+                    firstFrameAuditLogged = false
+                }
+                consecutiveAuditFailures = 0
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+            return nil
+        }
+
+        if !firstFrameAuditLogged {
+            firstFrameAuditLogged = true
+            extLog("PillionExt: first \(tier.shortLabel) frame — \(JPEGAudit.describeSegments(finalJpg)) (\(String(format: "%.1f", encMs))ms)")
+        }
+
+        stateCond.lock()
+        statEncodeMsTotal += encMs
+        statEncodedFrames += 1
+        statLastEffQ = encoded.effectiveQuality
+        statLastFrameKB = Double(finalJpg.count) / 1024.0
+        stateCond.unlock()
+        return finalJpg
     }
 
     private func maybePublishStats(now: Double, lastStatsAt: inout Double) {
@@ -553,6 +615,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let ackMode = controller.ackMode
         let paused = controller.dashPaused
         let transport = sessionTransport
+        let dashStr = "\(Int(dash.width))x\(Int(dash.height))"
         statAcks = 0; statAckBytes = 0; statAckMsTotal = 0; statEncodeMsTotal = 0; statEncodedFrames = 0
         stateCond.unlock()
 
@@ -560,7 +623,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         let avgKB = acks > 0 ? (Double(ackBytes) / 1024.0 / Double(acks)) : lastKB
         let linkKBps = acks > 0 ? (Double(ackBytes) / 1024.0 / dt) : estKBps
         let availMB = Self.availableMemoryMB()
-        let dashStr = "\(Int(dash.width))x\(Int(dash.height))"
 
         let memPart = availMB.map { " mem\($0)MB" } ?? ""
         let modeTag = ackMode == .sequenceBased ? "seq2" : "w1"
@@ -639,7 +701,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             formatLogged = true
             shouldLogFormat = true
         }
-        // Replacing latestSlot immediately releases any previously unread ReplayKit IOSurface.
         latestSlot = (pb, fix, captureAt)
         stateCond.signal()
         stateCond.unlock()
@@ -667,7 +728,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         stateCond.broadcast()
         stateCond.unlock()
 
-        // Allow in-flight frame to finish writing cleanly before tearing down EASession.
+        // Allow in-flight frame to finish writing cleanly before closing EASession.
         conn?.drainOutput(timeout: 0.20)
         conn?.close()
 

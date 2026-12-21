@@ -8,12 +8,14 @@ import PillionCore
 /// Hardened for high-FPS streaming inside the Broadcast Upload Extension:
 /// - Dedicated `.userInitiated` I/O thread retained strongly until teardown finishes.
 /// - Explicit stream-open barrier in `connect()` (fails fast if EASession refuses to open).
-/// - Segmented zero-copy output queue with O(1) cursor (no `Data.removeFirst`), never holding the
+/// - Segmented zero-copy output queue with O(1) cursor + 4 KB packet coalescing (merges the 19-byte
+///   NaviLite header with the first JPEG bytes into a single full iAP2 write!), never holding the
 ///   queue lock during `OutputStream.write()`, bounded per-tick pump so ACKs are never starved,
 ///   explicit `-1` error handling and zero-write retry backoff.
 /// - Per-packet `onAccepted(monotonicTime)` callback fired when the final byte is accepted by the stream.
-/// - Loops `while inp.hasBytesAvailable` on read events into a cursor-indexed input buffer.
-/// - Single monotonic deadline + payload length cap in `readFrame(timeout:)`.
+/// - Loops `while inp.hasBytesAvailable` into a `[UInt8]` cursor buffer (zero `Data` slice index traps!).
+/// - Single monotonic deadline for frame headers + generous payload continuation deadline so split
+///   frames never drop across 0.5 s reader poll boundaries.
 final class EAConn: NSObject, StreamDelegate, DashConn {
     private struct OutPacket {
         let segments: [Data]
@@ -25,8 +27,8 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
     private var session: EASession?
     private var input: InputStream?
     private var output: OutputStream?
-    private var streamThread: Thread?            // strong until ioDone fires
-    private var streamRunLoop: CFRunLoop?
+    private var streamThread: Thread?            // guarded by openCond; strong until deinit
+    private var streamRunLoop: CFRunLoop?        // guarded by openCond
     private let ioDone = DispatchSemaphore(value: 0)
 
     private let openCond = NSCondition()
@@ -37,13 +39,14 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
     private let inCond = NSCondition()
     private var closed = false                   // guarded by inCond
     private var tornDown = false                 // guarded by inCond
-    private var inBuf = Data()
+    private var inBuf = [UInt8]()                // Array always rebases to 0 on removeFirst
     private var inHead = 0
 
     private let outCond = NSCondition()
     private var outPackets: [OutPacket] = []
     private var outHead = 0
     private var retryScheduled = false
+    private var writeScratch = [UInt8](repeating: 0, count: 4_096) // owned solely by ea-io thread
 
     private let maxPumpBytesPerTick = 16_384     // keeps run loop responsive for inbound ACKs
     private let writeChunkSize = 4_096           // aligns with iOS iAP2 ~3.8-4 KB stream buffer
@@ -71,7 +74,9 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         }
         t.name = "pillion-ea-io"
         t.qualityOfService = .userInitiated
+        openCond.lock()
         streamThread = t
+        openCond.unlock()
         t.start()
 
         // Wait for both streams to open (or fail) before returning to handshake.
@@ -162,7 +167,7 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
     private func drainInput() {
         guard let inp = input else { return }
         var tmp = [UInt8](repeating: 0, count: 8192)
-        var received = Data()
+        var received = [UInt8]()
         while inp.hasBytesAvailable {
             let n = inp.read(&tmp, maxLength: tmp.count)
             if n > 0 {
@@ -182,19 +187,26 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
                 inBuf.removeAll(keepingCapacity: true)
                 inHead = 0
             }
-            inBuf.append(received)
+            inBuf.append(contentsOf: received)
             inCond.broadcast()
             inCond.unlock()
         }
     }
 
+    /// Coalesces up to `writeChunkSize` (4 KB) across adjacent segments of the head packet into
+    /// `writeScratch` (merging the 19-byte NaviLite header with the first JPEG bytes into one full
+    /// iAP2 packet!) and writes to `OutputStream` without holding `outCond`.
     @objc private func pumpOutput() {
         guard let out = output, !isClosed else { return }
         var pumped = 0
         var needRetry = false
 
         while pumped < maxPumpBytesPerTick && out.hasSpaceAvailable && !isClosed {
-            // Snapshot next segment slice under outCond, then release lock before calling out.write()!
+            let maxCopy = min(writeChunkSize, maxPumpBytesPerTick - pumped)
+            var staged = 0
+
+            // Stage bytes from the head packet (possibly spanning header segment + JPEG segment)
+            // under outCond, then release the lock BEFORE calling out.write().
             outCond.lock()
             while outHead < outPackets.count && outPackets[outHead].segIndex >= outPackets[outHead].segments.count {
                 let cb = outPackets[outHead].onAccepted
@@ -211,25 +223,41 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
                 outCond.unlock()
                 return
             }
-            let seg = outPackets[outHead].segments[outPackets[outHead].segIndex]
-            let offset = outPackets[outHead].byteOffset
-            let remaining = seg.count - offset
-            let toWrite = min(remaining, writeChunkSize, maxPumpBytesPerTick - pumped)
+
+            let pkt = outPackets[outHead]
+            var sIdx = pkt.segIndex
+            var sOff = pkt.byteOffset
+            writeScratch.withUnsafeMutableBufferPointer { dstBuf in
+                let dst = dstBuf.baseAddress!
+                while staged < maxCopy && sIdx < pkt.segments.count {
+                    let seg = pkt.segments[sIdx]
+                    let avail = seg.count - sOff
+                    if avail <= 0 {
+                        sIdx += 1
+                        sOff = 0
+                        continue
+                    }
+                    let take = min(avail, maxCopy - staged)
+                    seg.withUnsafeBytes { raw in
+                        if let src = raw.baseAddress {
+                            memcpy(dst.advanced(by: staged), src.advanced(by: sOff), take)
+                        }
+                    }
+                    staged += take
+                    sOff += take
+                    if sOff >= seg.count {
+                        sIdx += 1
+                        sOff = 0
+                    }
+                }
+            }
             outCond.unlock()
 
-            if toWrite <= 0 {
-                outCond.lock()
-                if outHead < outPackets.count {
-                    outPackets[outHead].segIndex += 1
-                    outPackets[outHead].byteOffset = 0
-                }
-                outCond.unlock()
-                continue
-            }
+            guard staged > 0 else { continue }
 
-            let written = seg.withUnsafeBytes { raw -> Int in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return out.write(base.advanced(by: offset), maxLength: toWrite)
+            let written = writeScratch.withUnsafeBufferPointer { buf -> Int in
+                guard let base = buf.baseAddress else { return 0 }
+                return out.write(base, maxLength: staged)
             }
 
             if written > 0 {
@@ -237,10 +265,18 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
                 var finishedCb: ((Double) -> Void)? = nil
                 outCond.lock()
                 if outHead < outPackets.count {
-                    outPackets[outHead].byteOffset += written
-                    if outPackets[outHead].byteOffset >= seg.count {
-                        outPackets[outHead].segIndex += 1
-                        outPackets[outHead].byteOffset = 0
+                    var rem = written
+                    while rem > 0 && outPackets[outHead].segIndex < outPackets[outHead].segments.count {
+                        let segLen = outPackets[outHead].segments[outPackets[outHead].segIndex].count
+                        let leftInSeg = segLen - outPackets[outHead].byteOffset
+                        if rem >= leftInSeg {
+                            rem -= leftInSeg
+                            outPackets[outHead].segIndex += 1
+                            outPackets[outHead].byteOffset = 0
+                        } else {
+                            outPackets[outHead].byteOffset += rem
+                            rem = 0
+                        }
                     }
                     if outPackets[outHead].segIndex >= outPackets[outHead].segments.count {
                         finishedCb = outPackets[outHead].onAccepted
@@ -259,13 +295,11 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
                 markClosed()
                 return
             } else {
-                // Stream returned 0 despite hasSpaceAvailable: schedule a short retry so queue cannot strand.
                 needRetry = true
                 break
             }
         }
 
-        // If we hit our per-tick fairness quota and still have space + bytes, re-arm pump on next runloop turn.
         outCond.lock()
         let hasMore = outHead < outPackets.count
         let shouldScheduleRetry = needRetry && hasMore && !retryScheduled
@@ -275,7 +309,10 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         if shouldScheduleRetry {
             perform(#selector(retryPumpAfterZeroWrite), with: nil, afterDelay: 0.005)
         } else if hasMore && out.hasSpaceAvailable && !isClosed {
-            if let t = streamThread {
+            openCond.lock()
+            let t = streamThread
+            openCond.unlock()
+            if let t = t {
                 perform(#selector(pumpOutput), on: t, with: nil, waitUntilDone: false)
             }
         }
@@ -341,11 +378,12 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         outPackets.append(OutPacket(segments: nonEmpty, onAccepted: onAccepted))
         outCond.unlock()
 
-        if let t = streamThread {
+        openCond.lock()
+        let t = streamThread
+        let rl = streamRunLoop
+        openCond.unlock()
+        if let t = t {
             perform(#selector(pumpOutput), on: t, with: nil, waitUntilDone: false)
-            openCond.lock()
-            let rl = streamRunLoop
-            openCond.unlock()
             if let rl = rl { CFRunLoopWakeUp(rl) }
         }
     }
@@ -367,13 +405,14 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         guard first else { return }
 
         markClosed()
-        if streamThread != nil {
+        openCond.lock()
+        let hasThread = (streamThread != nil)
+        openCond.unlock()
+        if hasThread {
             _ = ioDone.wait(timeout: .now() + 2.0)
         }
-        streamThread = nil
-        input = nil
-        output = nil
-        session = nil
+        // Streams and session are safely released on deinit after the I/O thread exits;
+        // avoids any concurrent nil race if ioDone timed out.
     }
 
     private func readBytes(_ n: Int, deadlineMono: Double) throws -> [UInt8] {
@@ -415,7 +454,10 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         guard size >= 0 && size <= NaviLite.maxReasonablePayload else {
             throw err("invalid frame payload size \(size)")
         }
-        let payload = size > 0 ? try readBytes(size, deadlineMono: deadline) : []
+        // Once a valid header has been consumed, guarantee at least 1.0s for its payload so a
+        // frame split across a short reader poll timeout is never lost.
+        let payloadDeadline = max(deadline, StreamingController.monotonicNow() + 1.0)
+        let payload = size > 0 ? try readBytes(size, deadlineMono: payloadDeadline) : []
         return NaviFrame(svc: Int(h[6]), payload: payload)
     }
 

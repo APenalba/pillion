@@ -110,8 +110,8 @@ public enum AppGroupResolver {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil
     }
 
-    /// Resolved shared container URL, or nil if no App Group entitlement survived re-signing.
-    public static var container: URL? {
-        id.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+    /// Resolved shared container URL (cached once), or nil if no App Group entitlement survived re-signing.
+    public static let container: URL? = id.flatMap {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
     }
 }

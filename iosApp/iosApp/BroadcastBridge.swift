@@ -16,6 +16,7 @@ final class BroadcastBridge: ObservableObject {
     private var lastSettingsWriteAt: TimeInterval = 0
     private var pendingSettingsWork: DispatchWorkItem?
     private var activeBroadcast = false
+    private var stalenessTimer: Timer?
 
     init() {
         controller = BroadcastMirrorController()
@@ -52,11 +53,26 @@ final class BroadcastBridge: ObservableObject {
     }
 
     deinit {
+        stalenessTimer?.invalidate()
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let me = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterRemoveEveryObserver(center, me)
         if let obs = foregroundObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func setBroadcastActive(_ active: Bool) {
+        activeBroadcast = active
+        if active {
+            if stalenessTimer == nil {
+                stalenessTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                    self?.refreshStatsFromExtension()
+                }
+            }
+        } else {
+            stalenessTimer?.invalidate()
+            stalenessTimer = nil
         }
     }
 
@@ -130,11 +146,11 @@ final class BroadcastBridge: ObservableObject {
             DispatchQueue.main.async {
                 switch signal {
                 case "app.pillion.broadcast.started":
-                    bridge.activeBroadcast = true
+                    bridge.setBroadcastActive(true)
                     bridge.controller.setActive(active: true)
                     bridge.refreshStatsFromExtension()
                 case "app.pillion.broadcast.stopped":
-                    bridge.activeBroadcast = false
+                    bridge.setBroadcastActive(false)
                     bridge.controller.setActive(active: false)
                 case "app.pillion.broadcast.stats":
                     bridge.refreshStatsFromExtension()
@@ -155,18 +171,24 @@ final class BroadcastBridge: ObservableObject {
         }
         let age = Date().timeIntervalSince1970 - snap.ts
         guard age < 6.0 else {
-            if activeBroadcast { controller.setActive(active: true) }
+            // Extension died (e.g. Jetsam) without posting .stopped: return cleanly to Idle.
+            if activeBroadcast && age > 10.0 {
+                setBroadcastActive(false)
+                controller.setActive(active: false)
+            } else if activeBroadcast {
+                controller.setActive(active: true)
+            }
             return
         }
         switch snap.phase {
         case .idle:
-            activeBroadcast = false
+            setBroadcastActive(false)
             controller.setActive(active: false)
         case .waiting, .connecting, .reconnecting:
-            activeBroadcast = true
+            setBroadcastActive(true)
             controller.setConnecting()
         case .streaming, .paused:
-            activeBroadcast = true
+            setBroadcastActive(true)
             controller.updateStats(
                 fps: snap.fps,
                 kbPerFrame: Int32(snap.kbPerFrame.rounded()),
@@ -176,7 +198,7 @@ final class BroadcastBridge: ObservableObject {
                 codecLabel: snap.phase == .paused ? "\(snap.codec) · paused" : snap.codec
             )
         case .error:
-            activeBroadcast = true
+            setBroadcastActive(true)
             controller.setError(message: snap.error ?? "Connection error")
         }
     }

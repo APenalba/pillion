@@ -297,11 +297,12 @@ let fixtures = [
 
 // Explicit highQualityDownsample: false to faithfully reproduce iOS's legacy single-pass bilinear bug on macOS.
 let legacyCI = CIContext(options: [.cacheIntermediates: false, .highQualityDownsample: false])
-let downscaler = FrameDownscaler(highQualityResampling: true)
+let downscalerHQ = FrameDownscaler(highQualityResampling: true)
+let downscalerL3 = FrameDownscaler(highQualityResampling: false)
 let encoder = CompactJPEGEncoder()
 let frame = Frame420(width: 480, height: 240)
 
-var md = "## Pillion iOS Pipeline Benchmark (`macos-latest` Release)\n\n"
+var md = "## Pillion iOS Pipeline Benchmark (`macos-15-intel` Release)\n\n"
 md += "| Scene | Pipeline | Median ms | JPEG Bytes | Stripped Δ | Text-SSIM | Whole SSIM | Est. FPS @ 55 KB/s | Est. FPS @ 100 KB/s | CCU Audit |\n"
 md += "|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
 
@@ -319,20 +320,24 @@ for fx in fixtures {
         Entry(label: "Legacy (Bilinear + ImageIO q40)", run: {
             legacyEncode(fx.pixelBuffer, ci: legacyCI, quality: 0.40)
         }, isFillRef: false, enforceStrictAudit: false),
-        Entry(label: "Apple Opt (vImage + Fill + ImageIO q40 + Strip)", run: {
-            guard let ds = downscaler.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
+        Entry(label: "Apple Opt (vImage L5 + Fill + ImageIO q40 + Strip)", run: {
+            guard let ds = downscalerHQ.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
             return encoder.encodeAppleImageIO(ds, quality: 0.40)
         }, isFillRef: true, enforceStrictAudit: true),
-        Entry(label: "Standard Turbo (vImage + Fill + IJG q40)", run: {
-            guard let ds = downscaler.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
+        Entry(label: "Standard Turbo (vImage L5 + Fill + IJG q40)", run: {
+            guard let ds = downscalerHQ.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
             return encoder.encodeStandardTurbo(ds, quality: 40, optimize: false)
         }, isFillRef: true, enforceStrictAudit: true),
-        Entry(label: "Compact Turbo Balanced (Flat DQT + Opt DHT, s135)", run: {
-            guard let ds = downscaler.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
+        Entry(label: "Compact Turbo L5 Balanced (Flat DQT + Opt DHT, s135)", run: {
+            guard let ds = downscalerHQ.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
             return encoder.encodeCompactTurbo(ds, lumaScalePct: 135, mediumChroma: false, optimize: true)
         }, isFillRef: true, enforceStrictAudit: true),
-        Entry(label: "Compact Turbo Fast (Flat DQT + Opt DHT, s190)", run: {
-            guard let ds = downscaler.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
+        Entry(label: "Compact Turbo L3 Balanced (Flat DQT + Opt DHT, s135)", run: {
+            guard let ds = downscalerL3.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
+            return encoder.encodeCompactTurbo(ds, lumaScalePct: 135, mediumChroma: false, optimize: true)
+        }, isFillRef: true, enforceStrictAudit: true),
+        Entry(label: "Compact Turbo L3 Fast (Flat DQT + Opt DHT, s190)", run: {
+            guard let ds = downscalerL3.downscale(fx.pixelBuffer, orientation: .up, layout: .fill, into: frame) else { return nil }
             return encoder.encodeCompactTurbo(ds, lumaScalePct: 190, mediumChroma: false, optimize: true)
         }, isFillRef: true, enforceStrictAudit: true),
     ]

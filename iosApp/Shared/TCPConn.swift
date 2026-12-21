@@ -45,6 +45,7 @@ final class TCPConn: DashConn {
         }
         var one: Int32 = 1
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         stateLock.lock()
         fd = s
         stateLock.unlock()

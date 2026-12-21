@@ -1,8 +1,9 @@
 import Foundation
 
 /// Tracks in-flight NaviLite image frames, matches IMAGE_ACK (service 80) by 16-bit LE sequence
-/// (falling back cleanly to single-flight FIFO if a CCU sends 0- or 1-byte ACKs), estimates true
-/// Bluetooth/iAP2 delivery throughput, adapts windowing, and drives automatic codec fallback.
+/// (falling back safely to single-flight FIFO if a CCU sends short or non-sequence ACKs),
+/// estimates true Bluetooth/iAP2 delivery throughput, adapts windowing, and drives safe automatic
+/// 3-tier codec compatibility fallback.
 ///
 /// Pure Foundation + deterministic monotonic timestamps — zero sleeps, zero I/O, 100% unit-testable.
 public final class StreamingController {
@@ -48,12 +49,14 @@ public final class StreamingController {
     public struct TimeoutResult: Equatable, Sendable {
         public let timedOutFrames: Int
         public let fellBackToTier: ActiveCodecTier?
+        public let resetPreferredTier: Bool
         public let linkDead: Bool
     }
 
     public private(set) var ackMode: AckMode = .probing
     public private(set) var inFlight: [InFlightFrame] = []
     public private(set) var activeCodecTier: ActiveCodecTier
+    public private(set) var preferredCodecTier: ActiveCodecTier
     public private(set) var codecConfirmed: Bool = false
     public private(set) var dashPaused: Bool = false
 
@@ -65,16 +68,20 @@ public final class StreamingController {
     /// EWMA estimated end-to-end delivery throughput in bytes/sec.
     public private(set) var estimatedBps: Double = 55_000.0
     /// EWMA stream-acceptance-to-ACK latency in seconds (approximates radio tail + dash JPEG decode).
-    public private(set) var estimatedAckLatencySec: Double = 0.060
-    /// True monotonic time of last valid ACK (or session start).
+    public private(set) var estimatedAckLatencySec: Double = 0.055
+    /// Last encoded wire bytes for reachable-FPS budget calculation.
+    private var lastAckedWireBytes: Double = 5_500.0
+    /// True monotonic time of last valid ACK (or session start / idle resume).
     public private(set) var lastAckAt: Double
+    /// Monotonic time of last inbound NaviLite frame of ANY service type from the bike.
+    public private(set) var lastInboundAt: Double
     /// Monotonic time of previous ACK completion (for inter-ACK service time measurement).
     private var prevAckAt: Double = 0
     /// Consecutive ACK timeouts since last successful ACK.
     public private(set) var consecutiveTimeouts: Int = 0
-    /// Consecutive timeouts while trying to confirm the current codec tier (before first ACK).
+    /// Consecutive timeouts on accepted frames while trying to confirm the current codec tier.
     private var unconfirmedTimeouts: Int = 0
-    /// Next 16-bit sequence number (1...65535, matching Android & existing iOS starting at 1).
+    /// Next 16-bit sequence number (1...65535).
     private var nextSeq: UInt16 = 1
 
     public let allowAutoFallback: Bool
@@ -84,63 +91,77 @@ public final class StreamingController {
     public init(
         initialCodec: CodecPreference = .auto,
         now: Double = 0,
-        ackTimeoutSec: Double = 1.2,
-        deadLinkTimeoutSec: Double = 5.0
+        ackTimeoutSec: Double = 2.0,
+        deadLinkTimeoutSec: Double = 8.0
     ) {
+        let initialTier: ActiveCodecTier
         switch initialCodec {
         case .auto:
-            self.activeCodecTier = .compactTurbo
+            initialTier = .compactTurbo
             self.allowAutoFallback = true
         case .standard:
-            self.activeCodecTier = .standardTurbo
+            initialTier = .standardTurbo
             self.allowAutoFallback = true
         case .apple:
-            self.activeCodecTier = .appleImageIO
+            initialTier = .appleImageIO
             self.allowAutoFallback = false
         }
+        self.activeCodecTier = initialTier
+        self.preferredCodecTier = initialTier
         self.lastAckAt = now
+        self.lastInboundAt = now
         self.ackTimeoutSec = ackTimeoutSec
         self.deadLinkTimeoutSec = deadLinkTimeoutSec
     }
 
     /// Maximum frames allowed un-ACKed simultaneously.
-    /// - During initial probe (first frames) or short-ACK FIFO CCUs: strictly 1 (unambiguous!).
-    /// - Once sequence-bearing ACKs are confirmed: 2 (overlaps ~45-55ms CCU decode with BT transmit!).
+    /// - Probing / short-ACK FIFO CCUs: strictly 1 (unambiguous!).
+    /// - Confirmed sequence-bearing ACKs: 2 when latency is healthy (overlaps ~45-55 ms CCU decode
+    ///   with Bluetooth transmit); drops back to 1 if acceptance-to-ACK latency exceeds 180 ms to
+    ///   avoid extra visual lag on heavily choked links.
     public var maxInFlight: Int {
         switch ackMode {
-        case .sequenceBased: return 2
-        case .probing, .fifoSingleFlight: return 1
+        case .sequenceBased:
+            return estimatedAckLatencySec > 0.18 ? 1 : 2
+        case .probing, .fifoSingleFlight:
+            return 1
         }
     }
 
     /// True if sender may encode and enqueue a new frame right now:
     /// - Dash hasn't requested STOP_CONTENT_UPDATE (56)
     /// - In-flight window has a free slot
-    /// - Zero frames currently sitting unaccepted in `EAConn.outQueue` (eliminates output bufferbloat!)
+    /// - Zero frames currently waiting for stream acceptance in `EAConn` (prevents output bufferbloat!)
     public var canSendNow: Bool {
         !dashPaused && inFlight.count < maxInFlight && !hasPendingStreamAcceptance
     }
 
     /// Target JPEG payload byte budget for the next frame given user's preset & target FPS.
+    /// Caps effective FPS at the dash's observed decode+link ceiling so we don't needlessly degrade
+    /// sharpness chasing an unreachable slider value (e.g. 30 fps on a 50 ms decoder).
     public func targetByteBudget(preset: StreamPreset, targetFps: Int) -> Int {
-        let fps = Double(max(1, min(targetFps, 30)))
-        // Account for 19-byte NaviLite header+CRC+meta overhead.
-        let rawBudget = Int((estimatedBps * preset.linkUtilization) / fps) - 19
+        let sliderFps = Double(max(1, min(targetFps, 30)))
+        let decodeCeilingFps = 1.0 / max(0.032, estimatedAckLatencySec)
+        let effFps = min(sliderFps, decodeCeilingFps)
+        let rawBudget = Int((estimatedBps * preset.linkUtilization) / effFps) - 19
         return max(preset.minFrameBudget, min(rawBudget, 28_000))
     }
 
-    /// Allocate the next 16-bit frame sequence number (never 0 on wrap, matching clean positive sequence).
+    /// Allocate the next 16-bit frame sequence number (1...65535).
     public func allocateSequence() -> UInt16 {
         let s = nextSeq
         nextSeq = (s == UInt16.max) ? 1 : (s &+ 1)
         return s
     }
 
+    /// Record ANY inbound frame from the dash (keeps dead-link watchdog accurate even when idle/paused).
+    public func onAnyInboundFrame(receivedAt: Double) {
+        lastInboundAt = receivedAt
+    }
+
     /// Record a frame handed off to the transport's send queue.
     public func onFrameEnqueued(seq: UInt16, wireBytes: Int, captureAt: Double, enqueuedAt: Double) {
         if inFlight.isEmpty && (enqueuedAt - lastAckAt) > 2.0 {
-            // Returning from an idle/static screen gap: reset watchdog baseline so the old idle gap
-            // isn't mistaken for a dead link.
             lastAckAt = enqueuedAt
         }
         inFlight.append(InFlightFrame(
@@ -162,49 +183,67 @@ public final class StreamingController {
 
     /// Process an inbound `IMAGE_ACK` (service 80) immediately upon arrival on the reader thread.
     public func onImageAck(payload: [UInt8], receivedAt: Double) -> AckMatchResult {
+        lastInboundAt = receivedAt
         let parsedSeq = NaviLite.parseImageAckSequence(payload)
 
         let matchedIndex: Int?
-        if let seq = parsedSeq {
-            if ackMode == .probing {
+        switch ackMode {
+        case .probing:
+            if let seq = parsedSeq, let idx = inFlight.firstIndex(where: { $0.seq == seq }) {
+                // Exact 16-bit LE sequence match confirmed!
                 ackMode = .sequenceBased
+                matchedIndex = idx
+            } else if !inFlight.isEmpty {
+                // Either short (0-1 byte) payload OR non-sequence 2+ byte status payload:
+                // safely lock into unambiguous FIFO single-flight rather than ignoring ACKs forever.
+                ackMode = .fifoSingleFlight
+                matchedIndex = 0
+            } else {
+                return AckMatchResult(matchedFrame: nil, ignoredSeq: parsedSeq, serviceIntervalSec: nil, acceptanceToAckMs: nil, endToEndMs: nil)
+            }
+
+        case .sequenceBased:
+            guard let seq = parsedSeq else {
+                ackMode = .fifoSingleFlight
+                matchedIndex = inFlight.isEmpty ? nil : 0
+                if matchedIndex == nil {
+                    return AckMatchResult(matchedFrame: nil, ignoredSeq: nil, serviceIntervalSec: nil, acceptanceToAckMs: nil, endToEndMs: nil)
+                }
+                break
             }
             matchedIndex = inFlight.firstIndex(where: { $0.seq == seq })
             if matchedIndex == nil {
                 return AckMatchResult(matchedFrame: nil, ignoredSeq: seq, serviceIntervalSec: nil, acceptanceToAckMs: nil, endToEndMs: nil)
             }
-        } else {
-            // Short (0- or 1-byte) ACK payload: switch permanently to unambiguous FIFO single-flight.
-            ackMode = .fifoSingleFlight
+
+        case .fifoSingleFlight:
             matchedIndex = inFlight.isEmpty ? nil : 0
             if matchedIndex == nil {
-                return AckMatchResult(matchedFrame: nil, ignoredSeq: nil, serviceIntervalSec: nil, acceptanceToAckMs: nil, endToEndMs: nil)
+                return AckMatchResult(matchedFrame: nil, ignoredSeq: parsedSeq, serviceIntervalSec: nil, acceptanceToAckMs: nil, endToEndMs: nil)
             }
         }
 
         let idx = matchedIndex!
         let frame = inFlight[idx]
-        // Drop any older un-ACKed frames superseded by a newer sequence ACK (e.g. dropped earlier ACK).
         inFlight.removeFirst(idx + 1)
 
         codecConfirmed = true
         consecutiveTimeouts = 0
         unconfirmedTimeouts = 0
         lastAckAt = receivedAt
+        lastAckedWireBytes = Double(frame.wireBytes)
 
-        // True active service interval: excludes idle gaps before enqueuedAt AND excludes overlap
-        // already billed to the previous ACK!
+        // True active service interval: excludes idle gaps before enqueuedAt AND overlap billed to prevAck.
         let startRef = max(frame.enqueuedAt, prevAckAt)
         let service = receivedAt - startRef
         prevAckAt = receivedAt
 
         var instService: Double? = nil
-        if service >= 0.004 && service <= 2.0 {
+        if service >= 0.004 && service <= 2.5 {
             instService = service
             let instBps = Double(frame.wireBytes) / service
-            // Clamp wild instantaneous spikes (e.g. buffered burst ACKs) while adapting smoothly.
             let clampedBps = min(max(instBps, 12_000.0), 400_000.0)
-            let alpha = (clampedBps < estimatedBps) ? 0.28 : 0.18 // fast backoff, smooth recovery
+            let alpha = (clampedBps < estimatedBps) ? 0.28 : 0.18
             estimatedBps = (1.0 - alpha) * estimatedBps + alpha * clampedBps
         }
 
@@ -239,60 +278,99 @@ public final class StreamingController {
         }
     }
 
+    /// Step down codec on repeated local JPEG audit failures so the stream can never stall silently.
+    public func forceFallbackAfterAuditFailure() -> ActiveCodecTier? {
+        guard let next = activeCodecTier.nextFallback() else { return nil }
+        activeCodecTier = next
+        unconfirmedTimeouts = 0
+        return next
+    }
+
     /// Check whether the oldest in-flight frame has timed out without an ACK.
-    /// Drives automatic codec tier fallback if the CCU never ACKs the initial tier,
-    /// and signals dead-link reconnect after `deadLinkTimeoutSec` with zero ACKs.
+    /// - Keeps unaccepted (`acceptedAt == nil`) frames in `inFlight` so a BT stall cannot build an
+    ///   unbounded stale queue inside `EAConn`.
+    /// - Only triggers codec fallback when frames were actually accepted by the stream and dash is unpaused.
+    /// - If every fallback tier gets zero ACKs (dash not on NAV screen), resets back to preferred tier.
+    /// - Requires both zero ACKs AND zero inbound frames of any type for `deadLinkTimeoutSec` before
+    ///   declaring the link dead.
     public func checkTimeouts(now: Double) -> TimeoutResult {
         guard let oldest = inFlight.first else {
-            return TimeoutResult(timedOutFrames: 0, fellBackToTier: nil, linkDead: false)
+            return TimeoutResult(timedOutFrames: 0, fellBackToTier: nil, resetPreferredTier: false, linkDead: false)
         }
         let refTime = oldest.acceptedAt ?? oldest.enqueuedAt
         guard (now - refTime) >= ackTimeoutSec else {
-            return TimeoutResult(timedOutFrames: 0, fellBackToTier: nil, linkDead: false)
+            return TimeoutResult(timedOutFrames: 0, fellBackToTier: nil, resetPreferredTier: false, linkDead: false)
         }
 
-        let cleared = inFlight.count
-        inFlight.removeAll()
-        consecutiveTimeouts += 1
+        let oldestWasAccepted = (oldest.acceptedAt != nil)
+        let cleared: Int
+        if oldestWasAccepted {
+            // Clear only accepted frames; leave any still-queued unaccepted frame intact to block
+            // further enqueues until the stream drains or deadLinkTimeoutSec trips.
+            let before = inFlight.count
+            inFlight.removeAll { $0.acceptedAt != nil }
+            cleared = before - inFlight.count
+        } else {
+            cleared = 0
+        }
 
-        // Back off estimated throughput on genuine timeout (gentle floor at 15 KB/s).
-        estimatedBps = max(15_000.0, estimatedBps * 0.65)
+        consecutiveTimeouts += 1
+        estimatedBps = max(15_000.0, estimatedBps * 0.70)
 
         var fellBack: ActiveCodecTier? = nil
-        if !codecConfirmed && allowAutoFallback {
+        var resetPreferred = false
+        if oldestWasAccepted && !dashPaused && !codecConfirmed && allowAutoFallback {
             unconfirmedTimeouts += 1
-            // Step down after 2 consecutive un-ACKed frames on the initial unconfirmed tier (~2.4s).
-            if unconfirmedTimeouts >= 2, let next = activeCodecTier.nextFallback() {
-                activeCodecTier = next
-                unconfirmedTimeouts = 0
-                fellBack = next
-                // Give the fallback tier a clean watchdog window.
-                lastAckAt = now
+            if unconfirmedTimeouts >= 2 {
+                if let next = activeCodecTier.nextFallback() {
+                    activeCodecTier = next
+                    unconfirmedTimeouts = 0
+                    fellBack = next
+                    lastAckAt = now
+                } else {
+                    // Exhausted all tiers with zero ACKs -> dash likely not on NAV screen yet, not a codec bug.
+                    activeCodecTier = preferredCodecTier
+                    unconfirmedTimeouts = 0
+                    resetPreferred = true
+                }
             }
         }
 
-        let linkDead = (now - lastAckAt) >= deadLinkTimeoutSec
-        return TimeoutResult(timedOutFrames: cleared, fellBackToTier: fellBack, linkDead: linkDead)
+        let noAcksLongEnough = (now - lastAckAt) >= deadLinkTimeoutSec
+        let noInboundLongEnough = (now - lastInboundAt) >= deadLinkTimeoutSec
+        let stuckUnaccepted = !oldestWasAccepted && (now - oldest.enqueuedAt) >= deadLinkTimeoutSec
+        let linkDead = !dashPaused && ((noAcksLongEnough && noInboundLongEnough) || stuckUnaccepted)
+
+        return TimeoutResult(
+            timedOutFrames: cleared,
+            fellBackToTier: fellBack,
+            resetPreferredTier: resetPreferred,
+            linkDead: linkDead
+        )
     }
 
     /// Re-apply live codec preference change from Settings.
     public func updateCodecPreference(_ pref: CodecPreference) {
         switch pref {
         case .auto:
+            preferredCodecTier = .compactTurbo
             if activeCodecTier != .compactTurbo {
                 activeCodecTier = .compactTurbo
                 codecConfirmed = false
                 unconfirmedTimeouts = 0
             }
         case .standard:
+            preferredCodecTier = .standardTurbo
             if activeCodecTier != .standardTurbo {
                 activeCodecTier = .standardTurbo
                 codecConfirmed = false
                 unconfirmedTimeouts = 0
             }
         case .apple:
+            preferredCodecTier = .appleImageIO
             activeCodecTier = .appleImageIO
             codecConfirmed = true
+            unconfirmedTimeouts = 0
         }
     }
 

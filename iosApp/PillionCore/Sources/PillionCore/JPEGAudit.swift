@@ -216,9 +216,13 @@ public enum JPEGAudit {
                 case 0xDB: parts.append("DQT(\(len + 2)B)")
                 case 0xC4: parts.append("DHT(\(len + 2)B)")
                 case 0xC0:
-                    let h = (Int(bytes[i + 5]) << 8) | Int(bytes[i + 6])
-                    let w = (Int(bytes[i + 7]) << 8) | Int(bytes[i + 8])
-                    parts.append("SOF0(\(w)x\(h))")
+                    if len >= 7 {
+                        let h = (Int(bytes[i + 5]) << 8) | Int(bytes[i + 6])
+                        let w = (Int(bytes[i + 7]) << 8) | Int(bytes[i + 8])
+                        parts.append("SOF0(\(w)x\(h))")
+                    } else {
+                        parts.append("SOF0(short)")
+                    }
                 case 0xDA:
                     parts.append("SOS..EOI")
                     return parts.joined(separator: " ") + " total=\(count)B"
