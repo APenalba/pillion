@@ -28,9 +28,9 @@ public final class Frame420 {
 
     /// Clear entire frame to pure black (Y=0, Cb=128, Cr=128).
     public func clearBlack() {
-        y.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
-        cb.withUnsafeMutableBytes { memset($0.baseAddress!, 128, $0.count) }
-        cr.withUnsafeMutableBytes { memset($0.baseAddress!, 128, $0.count) }
+        y.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 0, $0.count) }
+        cb.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 128, $0.count) }
+        cr.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 128, $0.count) }
     }
 
     /// Replicate edge rows/columns into MCU padding (e.g. rows 234..239 for 480x234 XMAX/NMAX dash).

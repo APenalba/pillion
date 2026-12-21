@@ -568,10 +568,9 @@ public final class FrameDownscaler {
             let stride = dashW * 4
             let total = stride * dashH
             if bgraScratch.count != total { bgraScratch = [UInt8](repeating: 0, count: total) }
-            // CoreImage renders toBitmap bottom-up; flip explicitly to top-down (y' = h - y) for JPEG scanlines.
-            let topDown = composited.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
+            // CIContext.render(_:toBitmap:) outputs top-down rows directly (verified by unit test).
             bgraScratch.withUnsafeMutableBytes { raw in
-                ci.render(topDown, toBitmap: raw.baseAddress!, rowBytes: stride, bounds: canvas, format: .BGRA8, colorSpace: srgb)
+                ci.render(composited, toBitmap: raw.baseAddress!, rowBytes: stride, bounds: canvas, format: .BGRA8, colorSpace: srgb)
             }
             return .bgra(data: bgraScratch, width: dashW, height: dashH, stride: stride)
         }

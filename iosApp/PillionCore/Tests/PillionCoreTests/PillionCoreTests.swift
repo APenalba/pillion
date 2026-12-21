@@ -108,14 +108,14 @@ final class PillionCoreTests: XCTestCase {
     func testByteBudgetConvergesQuickly() {
         let encoder = CompactJPEGEncoder()
         encoder.reset(maxQuality: 70)
-        let f = makeHighDetailFrame420(width: 480, height: 240)
+        let mapFrame = makeMapLikeFrame420(width: 480, height: 240)
         var lastBytes = 0
         for _ in 0..<5 {
-            if let r = encoder.encodeToBudget(.yuv420(f), tier: .compactTurbo, preset: .balanced, maxQuality: 70, targetBudgetBytes: 5_000) {
+            if let r = encoder.encodeToBudget(.yuv420(mapFrame), tier: .compactTurbo, preset: .balanced, maxQuality: 70, targetBudgetBytes: 5_000) {
                 lastBytes = r.data.count
             }
         }
-        XCTAssertLessThanOrEqual(lastBytes, 6_500, "Budget controller should converge near 5 KB budget, got \(lastBytes)B")
+        XCTAssertLessThanOrEqual(lastBytes, 6_000, "Budget controller should converge near 5 KB budget on map content, got \(lastBytes)B")
         XCTAssertGreaterThanOrEqual(lastBytes, 2_500)
     }
 
@@ -518,14 +518,22 @@ final class PillionCoreTests: XCTestCase {
         return f
     }
 
-    private func makeHighDetailFrame420(width: Int, height: Int) -> Frame420 {
+    private func makeMapLikeFrame420(width: Int, height: Int) -> Frame420 {
         let f = Frame420(width: width, height: height)
-        var state: UInt32 = 0x12345678
         for r in 0..<height {
             for c in 0..<width {
-                state = state &* 1664525 &+ 1013904223
-                let grid = (r % 12 == 0 || c % 16 == 0) ? 245 : 50
-                f.y[r * f.paddedWidth + c] = UInt8((grid + Int((state >> 24) & 0x3F)) / 2)
+                let banner = (r >= 8 && r < 68 && c >= 12 && c < 220)
+                let roadH = (r % 36 < 5)
+                let roadV = (c % 48 < 5)
+                let diag = abs((r * 2) - c) < 8
+                let textStripe = banner && (r % 10 < 3) && (c > 60) && ((c / 4) % 2 == 0)
+                let yVal: UInt8
+                if textStripe { yVal = 248 }
+                else if banner { yVal = 65 }
+                else if diag { yVal = 115 }
+                else if roadH || roadV { yVal = 240 }
+                else { yVal = 215 }
+                f.y[r * f.paddedWidth + c] = yVal
             }
         }
         f.padEdges()
