@@ -321,7 +321,7 @@ public final class FrameDownscaler {
         var errY: vImage_Error = kvImageNoError
         let yTempKey = TempSizeKey(srcW: effSrcYW, srcH: effSrcYH, dstW: yDstW, dstH: yDstH, flags: flags)
 
-        let runScaleY: (UnsafeMutableRawPointer, Int) -> Void = { srcPtr, srcStride in
+        func runScaleY(_ srcPtr: UnsafeMutableRawPointer, _ srcStride: Int) {
             var srcY = vImage_Buffer(
                 data: srcPtr,
                 height: vImagePixelCount(effSrcYH),
@@ -337,29 +337,29 @@ public final class FrameDownscaler {
                         width: vImagePixelCount(g.dstOriW),
                         rowBytes: frame.paddedWidth
                     )
-                    if lastYTempKey != yTempKey {
+                    if self.lastYTempKey != yTempKey {
                         let needed = vImageScale_Planar8(&srcY, &dstY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                        if needed > 0 { ensureTempBuffer(bytes: needed) }
-                        lastYTempKey = yTempKey
+                        if needed > 0 { self.ensureTempBuffer(bytes: needed) }
+                        self.lastYTempKey = yTempKey
                     }
-                    errY = tempBuf.withUnsafeMutableBytes { tmp in
+                    errY = self.tempBuf.withUnsafeMutableBytes { tmp in
                         vImageScale_Planar8(&srcY, &dstY, tmp.baseAddress, flags)
                     }
                 }
             } else {
-                preRotY.withUnsafeMutableBytes { preRaw in
+                self.preRotY.withUnsafeMutableBytes { preRaw in
                     var preY = vImage_Buffer(
                         data: preRaw.baseAddress!,
                         height: vImagePixelCount(g.preRotH),
                         width: vImagePixelCount(g.preRotW),
                         rowBytes: g.preRotW
                     )
-                    if lastYTempKey != yTempKey {
+                    if self.lastYTempKey != yTempKey {
                         let needed = vImageScale_Planar8(&srcY, &preY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                        if needed > 0 { ensureTempBuffer(bytes: needed) }
-                        lastYTempKey = yTempKey
+                        if needed > 0 { self.ensureTempBuffer(bytes: needed) }
+                        self.lastYTempKey = yTempKey
                     }
-                    errY = tempBuf.withUnsafeMutableBytes { tmp in
+                    errY = self.tempBuf.withUnsafeMutableBytes { tmp in
                         vImageScale_Planar8(&srcY, &preY, tmp.baseAddress, flags)
                     }
                 }
@@ -378,26 +378,26 @@ public final class FrameDownscaler {
         var errC: vImage_Error = kvImageNoError
         let cTempKey = TempSizeKey(srcW: effSrcCW, srcH: effSrcCH, dstW: preCW, dstH: preCH, flags: flags)
 
-        let runScaleC: (UnsafeMutableRawPointer, Int) -> Void = { srcPtr, srcStride in
+        func runScaleC(_ srcPtr: UnsafeMutableRawPointer, _ srcStride: Int) {
             var srcC = vImage_Buffer(
                 data: srcPtr,
                 height: vImagePixelCount(effSrcCH),
                 width: vImagePixelCount(effSrcCW),
                 rowBytes: srcStride
             )
-            preRotCbCr.withUnsafeMutableBytes { preRaw in
+            self.preRotCbCr.withUnsafeMutableBytes { preRaw in
                 var preC = vImage_Buffer(
                     data: preRaw.baseAddress!,
                     height: vImagePixelCount(preCH),
                     width: vImagePixelCount(preCW),
                     rowBytes: preCW * 2
                 )
-                if lastCTempKey != cTempKey {
+                if self.lastCTempKey != cTempKey {
                     let needed = vImageScale_CbCr8(&srcC, &preC, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                    if needed > 0 { ensureTempBuffer(bytes: needed) }
-                    lastCTempKey = cTempKey
+                    if needed > 0 { self.ensureTempBuffer(bytes: needed) }
+                    self.lastCTempKey = cTempKey
                 }
-                errC = tempBuf.withUnsafeMutableBytes { tmp in
+                errC = self.tempBuf.withUnsafeMutableBytes { tmp in
                     vImageScale_CbCr8(&srcC, &preC, tmp.baseAddress, flags)
                 }
             }
