@@ -70,6 +70,33 @@ void pj_deinterleave_cbcr(
     int height
 );
 
+/**
+ * Fast C/NEON 2x2 box pre-decimation for planar 8-bit luma when downscaling >= 2x
+ * (e.g. landscape iPhone 884x1768 -> 442x884 before Lanczos3 -> 240x480).
+ * Reads 2*dst_w x 2*dst_h pixels from src and writes dst_w x dst_h averaged pixels to dst.
+ */
+void pj_box2x2_planar8(
+    const uint8_t *src,
+    int src_stride,
+    uint8_t *dst,
+    int dst_stride,
+    int dst_w,
+    int dst_h
+);
+
+/**
+ * Fast C/NEON 2x2 box pre-decimation for interleaved CbCr8 (NV12 chroma plane).
+ * Reads 2*dst_w x 2*dst_h CbCr pixel pairs (4*dst_w bytes/row) and writes dst_w x dst_h pairs.
+ */
+void pj_box2x2_cbcr8(
+    const uint8_t *src,
+    int src_stride,
+    uint8_t *dst,
+    int dst_stride,
+    int dst_w,
+    int dst_h
+);
+
 /** Fast Q10 fixed-point BT.709 -> BT.601 full-range YCbCr 4:2:0 color matrix conversion on ROI. */
 void pj_bt709_to_bt601_yuv420(
     uint8_t *y,

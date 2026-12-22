@@ -53,8 +53,6 @@ public struct PillionLiveActivityAttributes: ActivityAttributes {
 /// `PillionBroadcast` (best-effort 1 Hz updates while Waze/Maps is in the foreground).
 /// Degrades silently on iOS < 16.2 or if the user has disabled Live Activities.
 enum PillionLiveActivityBridge {
-    private static var loggedUpdateProbe = false
-
     static func startIfNeeded(bikeName: String, presentation: LiveActivityPresentation) {
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
@@ -81,10 +79,6 @@ enum PillionLiveActivityBridge {
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
             let activities = Activity<PillionLiveActivityAttributes>.activities
-            if !loggedUpdateProbe {
-                loggedUpdateProbe = true
-                DebugLog.append("PillionLA: update probe activities=\(activities.count)")
-            }
             guard !activities.isEmpty else { return }
             let state = PillionLiveActivityAttributes.ContentState(from: presentation)
             let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(15))

@@ -26,6 +26,57 @@ void pj_deinterleave_cbcr(
     }
 }
 
+void pj_box2x2_planar8(
+    const uint8_t * restrict src,
+    int src_stride,
+    uint8_t * restrict dst,
+    int dst_stride,
+    int dst_w,
+    int dst_h
+) {
+    if (!src || !dst || dst_w <= 0 || dst_h <= 0) {
+        return;
+    }
+    for (int row = 0; row < dst_h; row++) {
+        const uint8_t * restrict s0 = src + (size_t)(row * 2) * (size_t)src_stride;
+        const uint8_t * restrict s1 = s0 + src_stride;
+        uint8_t * restrict d = dst + (size_t)row * (size_t)dst_stride;
+        for (int col = 0; col < dst_w; col++) {
+            const int x = col * 2;
+            const unsigned int sum = (unsigned int)s0[x] + (unsigned int)s0[x + 1]
+                + (unsigned int)s1[x] + (unsigned int)s1[x + 1] + 2U;
+            d[col] = (uint8_t)(sum >> 2);
+        }
+    }
+}
+
+void pj_box2x2_cbcr8(
+    const uint8_t * restrict src,
+    int src_stride,
+    uint8_t * restrict dst,
+    int dst_stride,
+    int dst_w,
+    int dst_h
+) {
+    if (!src || !dst || dst_w <= 0 || dst_h <= 0) {
+        return;
+    }
+    for (int row = 0; row < dst_h; row++) {
+        const uint8_t * restrict s0 = src + (size_t)(row * 2) * (size_t)src_stride;
+        const uint8_t * restrict s1 = s0 + src_stride;
+        uint8_t * restrict d = dst + (size_t)row * (size_t)dst_stride;
+        for (int col = 0; col < dst_w; col++) {
+            const int x = col * 4;
+            const unsigned int cb = (unsigned int)s0[x] + (unsigned int)s0[x + 2]
+                + (unsigned int)s1[x] + (unsigned int)s1[x + 2] + 2U;
+            const unsigned int cr = (unsigned int)s0[x + 1] + (unsigned int)s0[x + 3]
+                + (unsigned int)s1[x + 1] + (unsigned int)s1[x + 3] + 2U;
+            d[col * 2]     = (uint8_t)(cb >> 2);
+            d[col * 2 + 1] = (uint8_t)(cr >> 2);
+        }
+    }
+}
+
 static inline uint8_t pj_clamp_u8(int v) {
     if (v < 0) return 0;
     if (v > 255) return 255;

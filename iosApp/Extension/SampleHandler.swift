@@ -536,9 +536,10 @@ class SampleHandler: RPBroadcastSampleHandler {
             let hasSlot = (latestSlot != nil)
             let activeTier = controller.activeCodecTier
             let canReencodeStatic = !hasSlot && needsReencode && hasLastSentFrame
-            let canSharpenNow = !hasSlot && !canReencodeStatic && hasLastSentFrame && !sharpenedStatic
+            let sharpEligible = hasLastSentFrame && !sharpenedStatic
                 && activeTier == .compactTurbo
                 && encoder.currentLumaScalePct > CompactJPEGEncoder.qualityToMinScalePct(settings.quality) + 12.0
+            let canSharpenNow = !hasSlot && !canReencodeStatic && sharpEligible
             let needIdleSharpen = canSharpenNow && lastActiveMotionAt > 0 && (now - lastActiveMotionAt) >= 0.35
             let needKeepAlive = !hasSlot && !canReencodeStatic && !needIdleSharpen && cachedJpeg != nil && lastShipAt > 0 && (now - lastShipAt) >= 1.0
             let pacingReady = now >= nextSendDeadline
@@ -586,35 +587,55 @@ class SampleHandler: RPBroadcastSampleHandler {
                     continue
                 }
 
-                // 16x16 luma + 8x8 chroma block SAD dirty-frame gate: skip visually identical frames
-                // AND advance pacing deadline so static 60 Hz ReplayKit buffers don't spin downscale!
+                // 16x16 luma + 8x8 chroma block SAD dirty-frame gate:
+                // When ReplayKit keeps delivering unchanged buffers on a static screen, NEVER
+                // re-encode them as active motion — instead fire one-shot idle sharpen at >=350ms
+                // or ship `cachedJpeg` at >=1.0s with `isKeepAlive: true` (0 ms JPEG encode!).
                 if case .yuv420(let curYuv) = ds,
                    hasLastSentFrame,
                    !needsReencode,
-                   !curYuv.differs(from: lastSentFrame),
-                   (now - lastShipAt) < 1.0 {
-                    nextSendDeadline = max(nextSendDeadline, StreamingController.monotonicNow() + sendInterval)
-                    maybePublishStats(now: StreamingController.monotonicNow(), lastStatsAt: &lastStatsAt)
-                    continue
-                }
+                   !curYuv.differs(from: lastSentFrame) {
+                    let afterDiff = StreamingController.monotonicNow()
+                    if sharpEligible && lastActiveMotionAt > 0 && (afterDiff - lastActiveMotionAt) >= 0.35 {
+                        let tSharp0 = afterDiff
+                        guard let jpg = encodeAndAudit(
+                            ds: .yuv420(lastSentFrame), tier: activeTier, settings: settings, byteBudget: byteBudget,
+                            tEnc0: tSharp0, scaleMs: 0.0, sharpStatic: true, consecutiveAuditFailures: &consecutiveAuditFailures
+                        ) else {
+                            sharpenedStatic = true
+                            continue
+                        }
+                        sharpenedStatic = true
+                        cachedJpeg = jpg
+                        jpegToShip = jpg
+                        isKeepAliveFrame = true
+                    } else if (afterDiff - lastShipAt) >= 1.0, let cached = cachedJpeg {
+                        jpegToShip = cached
+                        isKeepAliveFrame = true
+                    } else {
+                        nextSendDeadline = max(nextSendDeadline, afterDiff + sendInterval)
+                        maybePublishStats(now: afterDiff, lastStatsAt: &lastStatsAt)
+                        continue
+                    }
+                } else {
+                    guard let jpg = encodeAndAudit(
+                        ds: ds, tier: activeTier, settings: settings, byteBudget: byteBudget,
+                        tEnc0: tEnc0, scaleMs: scaleMs, consecutiveAuditFailures: &consecutiveAuditFailures
+                    ) else {
+                        continue
+                    }
 
-                guard let jpg = encodeAndAudit(
-                    ds: ds, tier: activeTier, settings: settings, byteBudget: byteBudget,
-                    tEnc0: tEnc0, scaleMs: scaleMs, consecutiveAuditFailures: &consecutiveAuditFailures
-                ) else {
-                    continue
+                    if case .yuv420(let curYuv) = ds {
+                        lastSentFrame.copy(from: curYuv)
+                        hasLastSentFrame = true
+                    }
+                    needsReencode = false
+                    sharpenedStatic = false
+                    lastActiveMotionAt = StreamingController.monotonicNow()
+                    cachedJpeg = jpg
+                    jpegToShip = jpg
+                    isKeepAliveFrame = false
                 }
-
-                if case .yuv420(let curYuv) = ds {
-                    lastSentFrame.copy(from: curYuv)
-                    hasLastSentFrame = true
-                }
-                needsReencode = false
-                sharpenedStatic = false
-                lastActiveMotionAt = StreamingController.monotonicNow()
-                cachedJpeg = jpg
-                jpegToShip = jpg
-                isKeepAliveFrame = false
             } else if needsReencode && hasLastSentFrame {
                 // Re-encode the retained tiny 480x240 YUV420 frame under the newly selected/fallback tier.
                 captureTs = now
@@ -831,7 +852,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             extLog(logLine)
             snap.write(to: AppGroup.container)
             BroadcastSignal.post(BroadcastSignal.stats)
-            PillionLiveActivityBridge.update(presentation: LiveActivityPresentation.from(snapshot: snap))
         }
     }
 
@@ -853,11 +873,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         let emit = {
             snap.write(to: AppGroup.container)
             BroadcastSignal.post(BroadcastSignal.stats)
-            if phase == .idle {
-                PillionLiveActivityBridge.end()
-            } else {
-                PillionLiveActivityBridge.update(presentation: LiveActivityPresentation.from(snapshot: snap))
-            }
         }
         if phase == .idle {
             // Drain prior async stats writes in FIFO order before writing `.idle` on extension exit.

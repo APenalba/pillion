@@ -71,8 +71,11 @@ public final class StreamingController {
         inFlight.contains(where: { $0.acceptedAt == nil })
     }
 
-    /// EWMA estimated end-to-end active delivery throughput in bytes/sec (excludes keep-alives & Sniff wakes).
+    /// EWMA estimated end-to-end active delivery throughput in bytes/sec (ratio of EWMAs:
+    /// `ewmaActiveBytes / estimatedServiceSec`, immune to batched-ACK Jensen's inequality spikes!).
     public private(set) var estimatedBps: Double = 65_000.0
+    /// EWMA active wire bytes per frame (paired with `estimatedServiceSec`).
+    private var ewmaActiveBytes: Double = 4_875.0
     /// EWMA active inter-ACK completion interval in seconds (true pipeline service time).
     public private(set) var estimatedServiceSec: Double = 0.075
     /// EWMA active stream-acceptance-to-ACK RTT in seconds (includes queueing when window == 2).
@@ -275,11 +278,13 @@ public final class StreamingController {
         if service >= 0.004 && service <= 2.5 {
             instService = service
             if isActiveSample {
-                estimatedServiceSec = 0.80 * estimatedServiceSec + 0.20 * service
-                let instBps = Double(frame.wireBytes) / service
-                let clampedBps = min(max(instBps, 12_000.0), 400_000.0)
-                let alpha = (clampedBps < estimatedBps) ? 0.24 : 0.20
-                estimatedBps = (1.0 - alpha) * estimatedBps + alpha * clampedBps
+                // Ratio of EWMAs (`ewmaBytes / ewmaService`) avoids Jensen's inequality spikes
+                // when two ACKs arrive back-to-back in a single Bluetooth RX burst (e.g. 130ms + 10ms).
+                let alpha = (service > estimatedServiceSec) ? 0.24 : 0.18
+                ewmaActiveBytes = (1.0 - alpha) * ewmaActiveBytes + alpha * Double(frame.wireBytes)
+                estimatedServiceSec = (1.0 - alpha) * estimatedServiceSec + alpha * service
+                let ratioBps = ewmaActiveBytes / max(0.020, estimatedServiceSec)
+                estimatedBps = min(max(ratioBps, 12_000.0), 250_000.0)
             }
         }
 
@@ -288,6 +293,9 @@ public final class StreamingController {
             let lat = max(0, receivedAt - acceptedAt)
             if isActiveSample {
                 estimatedAckLatencySec = 0.8 * estimatedAckLatencySec + 0.2 * min(lat, 1.0)
+                updateSequenceWindow(activeAckLatencySec: lat)
+            } else if sequenceWindow == 1 && lat < 0.16 {
+                // Fast healthy keep-alive/wake ACKs can still help restore seq2 after congestion clears.
                 updateSequenceWindow(activeAckLatencySec: lat)
             }
             accMs = lat * 1000.0
@@ -375,6 +383,7 @@ public final class StreamingController {
         }
 
         consecutiveTimeouts += 1
+        estimatedServiceSec = min(2.0, estimatedServiceSec / 0.70)
         estimatedBps = max(15_000.0, estimatedBps * 0.70)
 
         var fellBack: ActiveCodecTier? = nil

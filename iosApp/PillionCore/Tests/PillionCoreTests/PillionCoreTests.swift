@@ -649,6 +649,72 @@ final class PillionCoreTests: XCTestCase {
         }
     }
 
+    func testBatchedAcksDoNotSpikeEstimatedBps() {
+        let ctrl = StreamingController(initialCodec: .auto, now: 0)
+        var t = 0.0
+        // Establish 2-in-flight steady state at ~70 KB/s (5 KB every ~71 ms).
+        let s0 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s0, wireBytes: 5_000, captureAt: t, enqueuedAt: t)
+        ctrl.onFrameStreamAccepted(seq: s0, acceptedAt: t + 0.001)
+        _ = ctrl.onImageAck(payload: [UInt8(s0 & 0xff), UInt8(s0 >> 8)], receivedAt: t + 0.071)
+        t += 0.071
+
+        // Simulate 15 pairs of Bluetooth-batched ACKs: 132 ms pause followed by 10 ms burst (mean 71 ms = ~70 KB/s).
+        for _ in 0..<15 {
+            let sA = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: sA, wireBytes: 5_000, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: sA, acceptedAt: t + 0.001)
+            let sB = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: sB, wireBytes: 5_000, captureAt: t + 0.002, enqueuedAt: t + 0.002)
+            ctrl.onFrameStreamAccepted(seq: sB, acceptedAt: t + 0.003)
+
+            _ = ctrl.onImageAck(payload: [UInt8(sA & 0xff), UInt8(sA >> 8)], receivedAt: t + 0.132)
+            _ = ctrl.onImageAck(payload: [UInt8(sB & 0xff), UInt8(sB >> 8)], receivedAt: t + 0.142)
+            t += 0.142
+            XCTAssertLessThan(ctrl.estimatedBps, 95_000, "Batched BT ACKs must not cause fake 130-150 KB/s spike (got \(ctrl.estimatedBps))")
+            XCTAssertGreaterThan(ctrl.estimatedBps, 50_000)
+        }
+    }
+
+    func testLandscapeBoxPreDecimationMatchesCoreImage() {
+        // Real iPhone 16 Pro ReplayKit capture geometry: 884x1920 420f rotated landscape (.left / .right -> 3.68x shrink).
+        let pb = makeQuadrant420fBuffer(width: 884, height: 1920)
+        let downscaler = FrameDownscaler(highQualityResampling: false)
+        let ci = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+
+        for orient in [CGImagePropertyOrientation.left, .right] {
+            let frame = Frame420(width: 480, height: 240)
+            guard case .yuv420(let out)? = downscaler.downscale(pb, orientation: orient, layout: .fill, into: frame) else {
+                return XCTFail("downscale failed for landscape orient \(orient)")
+            }
+            let ciImg = CIImage(cvPixelBuffer: pb).oriented(orient)
+            let e = ciImg.extent
+            let cw = e.height * 2.0
+            let cropRect = CGRect(x: e.origin.x + (e.width - cw) / 2, y: e.origin.y, width: cw, height: e.height)
+            let t = CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y)
+                .concatenating(CGAffineTransform(scaleX: 480.0 / cropRect.width, y: 240.0 / cropRect.height))
+            let rendered = ciImg.cropped(to: cropRect).transformed(by: t).cropped(to: CGRect(x: 0, y: 0, width: 480, height: 240))
+            guard let cg = ci.createCGImage(rendered, from: CGRect(x: 0, y: 0, width: 480, height: 240)) else {
+                return XCTFail("createCGImage failed")
+            }
+            var rgba = [UInt8](repeating: 0, count: 480 * 240 * 4)
+            rgba.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(
+                    data: raw.baseAddress, width: 480, height: 240, bitsPerComponent: 8,
+                    bytesPerRow: 480 * 4, space: srgb,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { return }
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 480, height: 240))
+            }
+            for (px, py) in [(120, 60), (360, 60), (120, 180), (360, 180)] {
+                let cpuY = Int(out.y[py * out.paddedWidth + px])
+                let ciY = Int(rgba[(py * 480 + px) * 4])
+                XCTAssertLessThanOrEqual(abs(cpuY - ciY), 22, "Box2x2 landscape orient \(orient.rawValue) mismatch at (\(px),\(py)): cpu=\(cpuY) ci=\(ciY)")
+            }
+        }
+    }
+
     func testLiveActivityPresentationMapping() {
         let streaming = LiveActivityPresentation.from(snapshot: BroadcastStatsSnapshot(
             phase: .streaming, fps: 14.6, kbPerFrame: 5.2, codec: "Turbo"

@@ -32,6 +32,8 @@ public final class FrameDownscaler {
         let flags: vImage_Flags
     }
 
+    private var midY: [UInt8] = []
+    private var midCbCr: [UInt8] = []
     private var preRotY: [UInt8] = []
     private var preRotCbCr: [UInt8] = []
     private var preRotCb: [UInt8] = []
@@ -287,80 +289,123 @@ public final class FrameDownscaler {
         let needsClear = (g.dstOriW < frame.width || g.dstOriH < frame.height)
         if needsClear { frame.clearBlack() }
 
-        // 1. Scale Y plane from cropped source ROI into preRotY (or directly into frame.y if unrotated full-frame).
-        var srcY = vImage_Buffer(
-            data: yBase.advanced(by: g.bufCropY * yRowBytes + g.bufCropX),
-            height: vImagePixelCount(g.bufCropH),
-            width: vImagePixelCount(g.bufCropW),
-            rowBytes: yRowBytes
-        )
+        // 1. Scale Y plane from cropped source ROI into preRotY (or directly into frame.y if unrotated).
+        // When shrinking >= 2x in both axes (e.g. landscape 884x1768 -> 240x480 = 3.68x), run a fast
+        // C/NEON 2x2 box pre-decimation first so Lanczos3 operates on 4x fewer pixels with half the
+        // tap width (~2.5x faster scale + cleaner text edges).
         let directY = (g.rotationConstant == UInt8(kRotate0DegreesClockwise))
-        var errY: vImage_Error = kvImageNoError
         let yDstW = directY ? g.dstOriW : g.preRotW
         let yDstH = directY ? g.dstOriH : g.preRotH
-        let yTempKey = TempSizeKey(srcW: g.bufCropW, srcH: g.bufCropH, dstW: yDstW, dstH: yDstH, flags: flags)
-        if directY {
-            frame.y.withUnsafeMutableBytes { dstRaw in
-                let dstPtr = dstRaw.baseAddress!.advanced(by: g.dstOriY * frame.paddedWidth + g.dstOriX)
-                var dstY = vImage_Buffer(
-                    data: dstPtr,
-                    height: vImagePixelCount(g.dstOriH),
-                    width: vImagePixelCount(g.dstOriW),
-                    rowBytes: frame.paddedWidth
-                )
-                if lastYTempKey != yTempKey {
-                    let needed = vImageScale_Planar8(&srcY, &dstY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                    if needed > 0 { ensureTempBuffer(bytes: needed) }
-                    lastYTempKey = yTempKey
+        let useBox2x2 = (g.bufCropW >= yDstW * 2 && g.bufCropH >= yDstH * 2 && g.bufCropW >= 4 && g.bufCropH >= 4)
+        let midW = (g.bufCropW / 4) * 2
+        let midH = (g.bufCropH / 4) * 2
+        let midCW = midW / 2
+        let midCH = midH / 2
+        if useBox2x2 {
+            let midYBytes = midW * midH
+            let midCBytes = midCW * 2 * midCH
+            if midY.count < midYBytes { midY = [UInt8](repeating: 0, count: midYBytes) }
+            if midCbCr.count < midCBytes { midCbCr = [UInt8](repeating: 0, count: midCBytes) }
+            let srcYPtr = yBase.advanced(by: g.bufCropY * yRowBytes + g.bufCropX).assumingMemoryBound(to: UInt8.self)
+            midY.withUnsafeMutableBufferPointer { dstBuf in
+                pj_box2x2_planar8(srcYPtr, Int32(yRowBytes), dstBuf.baseAddress, Int32(midW), Int32(midW), Int32(midH))
+            }
+            let srcCPtr = cBase.advanced(by: (g.bufCropY / 2) * cRowBytes + g.bufCropX).assumingMemoryBound(to: UInt8.self)
+            midCbCr.withUnsafeMutableBufferPointer { dstBuf in
+                pj_box2x2_cbcr8(srcCPtr, Int32(cRowBytes), dstBuf.baseAddress, Int32(midCW * 2), Int32(midCW), Int32(midCH))
+            }
+        }
+
+        let effSrcYW = useBox2x2 ? midW : g.bufCropW
+        let effSrcYH = useBox2x2 ? midH : g.bufCropH
+        var errY: vImage_Error = kvImageNoError
+        let yTempKey = TempSizeKey(srcW: effSrcYW, srcH: effSrcYH, dstW: yDstW, dstH: yDstH, flags: flags)
+
+        let runScaleY: (UnsafeMutableRawPointer, Int) -> Void = { srcPtr, srcStride in
+            var srcY = vImage_Buffer(
+                data: srcPtr,
+                height: vImagePixelCount(effSrcYH),
+                width: vImagePixelCount(effSrcYW),
+                rowBytes: srcStride
+            )
+            if directY {
+                frame.y.withUnsafeMutableBytes { dstRaw in
+                    let dstPtr = dstRaw.baseAddress!.advanced(by: g.dstOriY * frame.paddedWidth + g.dstOriX)
+                    var dstY = vImage_Buffer(
+                        data: dstPtr,
+                        height: vImagePixelCount(g.dstOriH),
+                        width: vImagePixelCount(g.dstOriW),
+                        rowBytes: frame.paddedWidth
+                    )
+                    if lastYTempKey != yTempKey {
+                        let needed = vImageScale_Planar8(&srcY, &dstY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                        if needed > 0 { ensureTempBuffer(bytes: needed) }
+                        lastYTempKey = yTempKey
+                    }
+                    errY = tempBuf.withUnsafeMutableBytes { tmp in
+                        vImageScale_Planar8(&srcY, &dstY, tmp.baseAddress, flags)
+                    }
                 }
-                errY = tempBuf.withUnsafeMutableBytes { tmp in
-                    vImageScale_Planar8(&srcY, &dstY, tmp.baseAddress, flags)
+            } else {
+                preRotY.withUnsafeMutableBytes { preRaw in
+                    var preY = vImage_Buffer(
+                        data: preRaw.baseAddress!,
+                        height: vImagePixelCount(g.preRotH),
+                        width: vImagePixelCount(g.preRotW),
+                        rowBytes: g.preRotW
+                    )
+                    if lastYTempKey != yTempKey {
+                        let needed = vImageScale_Planar8(&srcY, &preY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                        if needed > 0 { ensureTempBuffer(bytes: needed) }
+                        lastYTempKey = yTempKey
+                    }
+                    errY = tempBuf.withUnsafeMutableBytes { tmp in
+                        vImageScale_Planar8(&srcY, &preY, tmp.baseAddress, flags)
+                    }
                 }
             }
+        }
+        if useBox2x2 {
+            midY.withUnsafeMutableBytes { raw in runScaleY(raw.baseAddress!, midW) }
         } else {
-            preRotY.withUnsafeMutableBytes { preRaw in
-                var preY = vImage_Buffer(
-                    data: preRaw.baseAddress!,
-                    height: vImagePixelCount(g.preRotH),
-                    width: vImagePixelCount(g.preRotW),
-                    rowBytes: g.preRotW
-                )
-                if lastYTempKey != yTempKey {
-                    let needed = vImageScale_Planar8(&srcY, &preY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                    if needed > 0 { ensureTempBuffer(bytes: needed) }
-                    lastYTempKey = yTempKey
-                }
-                errY = tempBuf.withUnsafeMutableBytes { tmp in
-                    vImageScale_Planar8(&srcY, &preY, tmp.baseAddress, flags)
-                }
-            }
+            runScaleY(yBase.advanced(by: g.bufCropY * yRowBytes + g.bufCropX), yRowBytes)
         }
         guard errY == kvImageNoError else { return false }
 
         // 2. Scale interleaved CbCr plane.
-        var srcC = vImage_Buffer(
-            data: cBase.advanced(by: (g.bufCropY / 2) * cRowBytes + g.bufCropX),
-            height: vImagePixelCount(g.bufCropH / 2),
-            width: vImagePixelCount(g.bufCropW / 2),
-            rowBytes: cRowBytes
-        )
+        let effSrcCW = useBox2x2 ? midCW : (g.bufCropW / 2)
+        let effSrcCH = useBox2x2 ? midCH : (g.bufCropH / 2)
         var errC: vImage_Error = kvImageNoError
-        let cTempKey = TempSizeKey(srcW: g.bufCropW / 2, srcH: g.bufCropH / 2, dstW: preCW, dstH: preCH, flags: flags)
-        preRotCbCr.withUnsafeMutableBytes { preRaw in
-            var preC = vImage_Buffer(
-                data: preRaw.baseAddress!,
-                height: vImagePixelCount(preCH),
-                width: vImagePixelCount(preCW),
-                rowBytes: preCW * 2
+        let cTempKey = TempSizeKey(srcW: effSrcCW, srcH: effSrcCH, dstW: preCW, dstH: preCH, flags: flags)
+
+        let runScaleC: (UnsafeMutableRawPointer, Int) -> Void = { srcPtr, srcStride in
+            var srcC = vImage_Buffer(
+                data: srcPtr,
+                height: vImagePixelCount(effSrcCH),
+                width: vImagePixelCount(effSrcCW),
+                rowBytes: srcStride
             )
-            if lastCTempKey != cTempKey {
-                let needed = vImageScale_CbCr8(&srcC, &preC, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                if needed > 0 { ensureTempBuffer(bytes: needed) }
-                lastCTempKey = cTempKey
+            preRotCbCr.withUnsafeMutableBytes { preRaw in
+                var preC = vImage_Buffer(
+                    data: preRaw.baseAddress!,
+                    height: vImagePixelCount(preCH),
+                    width: vImagePixelCount(preCW),
+                    rowBytes: preCW * 2
+                )
+                if lastCTempKey != cTempKey {
+                    let needed = vImageScale_CbCr8(&srcC, &preC, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                    if needed > 0 { ensureTempBuffer(bytes: needed) }
+                    lastCTempKey = cTempKey
+                }
+                errC = tempBuf.withUnsafeMutableBytes { tmp in
+                    vImageScale_CbCr8(&srcC, &preC, tmp.baseAddress, flags)
+                }
             }
-            errC = tempBuf.withUnsafeMutableBytes { tmp in
-                vImageScale_CbCr8(&srcC, &preC, tmp.baseAddress, flags)
-            }
+        }
+        if useBox2x2 {
+            midCbCr.withUnsafeMutableBytes { raw in runScaleC(raw.baseAddress!, midCW * 2) }
+        } else {
+            runScaleC(cBase.advanced(by: (g.bufCropY / 2) * cRowBytes + g.bufCropX), cRowBytes)
         }
         guard errC == kvImageNoError else { return false }
 
