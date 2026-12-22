@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreImage
 import CoreVideo
 import ImageIO
+import CJPEGTurbo
 #if canImport(Metal)
 import Metal
 #endif
@@ -23,11 +24,21 @@ public enum DownscaledFrame {
 /// default 256 MB memory footprint and iOS's single-pass bilinear aliasing).
 /// Fallback path: lazy memory-capped `CIContext` with `highQualityDownsample: true` for BGRA / 10-bit.
 public final class FrameDownscaler {
+    private struct TempSizeKey: Equatable {
+        let srcW: Int
+        let srcH: Int
+        let dstW: Int
+        let dstH: Int
+        let flags: vImage_Flags
+    }
+
     private var preRotY: [UInt8] = []
     private var preRotCbCr: [UInt8] = []
     private var preRotCb: [UInt8] = []
     private var preRotCr: [UInt8] = []
     private var tempBuf: [UInt8] = []
+    private var lastYTempKey: TempSizeKey?
+    private var lastCTempKey: TempSizeKey?
     private var bgraScratch: [UInt8] = []
     private var lazyCI: CIContext?
 
@@ -285,6 +296,9 @@ public final class FrameDownscaler {
         )
         let directY = (g.rotationConstant == UInt8(kRotate0DegreesClockwise))
         var errY: vImage_Error = kvImageNoError
+        let yDstW = directY ? g.dstOriW : g.preRotW
+        let yDstH = directY ? g.dstOriH : g.preRotH
+        let yTempKey = TempSizeKey(srcW: g.bufCropW, srcH: g.bufCropH, dstW: yDstW, dstH: yDstH, flags: flags)
         if directY {
             frame.y.withUnsafeMutableBytes { dstRaw in
                 let dstPtr = dstRaw.baseAddress!.advanced(by: g.dstOriY * frame.paddedWidth + g.dstOriX)
@@ -294,8 +308,11 @@ public final class FrameDownscaler {
                     width: vImagePixelCount(g.dstOriW),
                     rowBytes: frame.paddedWidth
                 )
-                let needed = vImageScale_Planar8(&srcY, &dstY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                if needed > 0 { ensureTempBuffer(bytes: needed) }
+                if lastYTempKey != yTempKey {
+                    let needed = vImageScale_Planar8(&srcY, &dstY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                    if needed > 0 { ensureTempBuffer(bytes: needed) }
+                    lastYTempKey = yTempKey
+                }
                 errY = tempBuf.withUnsafeMutableBytes { tmp in
                     vImageScale_Planar8(&srcY, &dstY, tmp.baseAddress, flags)
                 }
@@ -308,8 +325,11 @@ public final class FrameDownscaler {
                     width: vImagePixelCount(g.preRotW),
                     rowBytes: g.preRotW
                 )
-                let needed = vImageScale_Planar8(&srcY, &preY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-                if needed > 0 { ensureTempBuffer(bytes: needed) }
+                if lastYTempKey != yTempKey {
+                    let needed = vImageScale_Planar8(&srcY, &preY, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                    if needed > 0 { ensureTempBuffer(bytes: needed) }
+                    lastYTempKey = yTempKey
+                }
                 errY = tempBuf.withUnsafeMutableBytes { tmp in
                     vImageScale_Planar8(&srcY, &preY, tmp.baseAddress, flags)
                 }
@@ -325,6 +345,7 @@ public final class FrameDownscaler {
             rowBytes: cRowBytes
         )
         var errC: vImage_Error = kvImageNoError
+        let cTempKey = TempSizeKey(srcW: g.bufCropW / 2, srcH: g.bufCropH / 2, dstW: preCW, dstH: preCH, flags: flags)
         preRotCbCr.withUnsafeMutableBytes { preRaw in
             var preC = vImage_Buffer(
                 data: preRaw.baseAddress!,
@@ -332,8 +353,11 @@ public final class FrameDownscaler {
                 width: vImagePixelCount(preCW),
                 rowBytes: preCW * 2
             )
-            let needed = vImageScale_CbCr8(&srcC, &preC, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
-            if needed > 0 { ensureTempBuffer(bytes: needed) }
+            if lastCTempKey != cTempKey {
+                let needed = vImageScale_CbCr8(&srcC, &preC, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+                if needed > 0 { ensureTempBuffer(bytes: needed) }
+                lastCTempKey = cTempKey
+            }
             errC = tempBuf.withUnsafeMutableBytes { tmp in
                 vImageScale_CbCr8(&srcC, &preC, tmp.baseAddress, flags)
             }
@@ -350,17 +374,13 @@ public final class FrameDownscaler {
             preRotCbCr.withUnsafeBufferPointer { srcBuf in
                 frame.cb.withUnsafeMutableBufferPointer { cbBuf in
                     frame.cr.withUnsafeMutableBufferPointer { crBuf in
-                        let s = srcBuf.baseAddress!
-                        let b = cbBuf.baseAddress!
-                        let r = crBuf.baseAddress!
-                        for row in 0..<dstCH {
-                            let sOff = row * preCW * 2
-                            let dOff = (dstCY + row) * frame.chromaWidth + dstCX
-                            for col in 0..<dstCW {
-                                b[dOff + col] = s[sOff + col * 2]
-                                r[dOff + col] = s[sOff + col * 2 + 1]
-                            }
-                        }
+                        let dOff = dstCY * frame.chromaWidth + dstCX
+                        pj_deinterleave_cbcr(
+                            srcBuf.baseAddress, Int32(preCW * 2),
+                            cbBuf.baseAddress! + dOff, Int32(frame.chromaWidth),
+                            crBuf.baseAddress! + dOff, Int32(frame.chromaWidth),
+                            Int32(dstCW), Int32(dstCH)
+                        )
                     }
                 }
             }
@@ -368,13 +388,12 @@ public final class FrameDownscaler {
             preRotCbCr.withUnsafeBufferPointer { srcBuf in
                 preRotCb.withUnsafeMutableBufferPointer { cbBuf in
                     preRotCr.withUnsafeMutableBufferPointer { crBuf in
-                        let s = srcBuf.baseAddress!
-                        let b = cbBuf.baseAddress!
-                        let r = crBuf.baseAddress!
-                        for i in 0..<preCBytes {
-                            b[i] = s[i * 2]
-                            r[i] = s[i * 2 + 1]
-                        }
+                        pj_deinterleave_cbcr(
+                            srcBuf.baseAddress, Int32(preCW * 2),
+                            cbBuf.baseAddress, Int32(preCW),
+                            crBuf.baseAddress, Int32(preCW),
+                            Int32(preCW), Int32(preCH)
+                        )
                     }
                 }
             }
@@ -447,44 +466,16 @@ public final class FrameDownscaler {
         return true
     }
 
-    /// Fixed-point (Q10) BT.709 -> BT.601 full-range YCbCr conversion on a tiny 480x240 frame (~60 us).
-    /// Y'  = Y  + 0.1016*(Cb-128) + 0.1961*(Cr-128)
-    /// Cb' = 128 + 0.9899*(Cb-128) - 0.1107*(Cr-128)
-    /// Cr' = 128 - 0.0725*(Cb-128) + 0.9834*(Cr-128)
+    /// Fast C/NEON fixed-point (Q10) BT.709 -> BT.601 full-range YCbCr conversion on active ROI.
     private static func convertBT709ToBT601(frame: Frame420, x0: Int, y0: Int, w: Int, h: Int) {
-        let cx0 = x0 / 2
-        let cy0 = y0 / 2
-        let cw = w / 2
-        let ch = h / 2
-        let yStride = frame.paddedWidth
-        let cStride = frame.chromaWidth
-
         frame.y.withUnsafeMutableBufferPointer { yBuf in
             frame.cb.withUnsafeMutableBufferPointer { cbBuf in
                 frame.cr.withUnsafeMutableBufferPointer { crBuf in
-                    let yp = yBuf.baseAddress!
-                    let bp = cbBuf.baseAddress!
-                    let rp = crBuf.baseAddress!
-                    for cy in 0..<ch {
-                        let cRow = (cy0 + cy) * cStride + cx0
-                        let yRow0 = (y0 + cy * 2) * yStride + x0
-                        let yRow1 = yRow0 + yStride
-                        for cx in 0..<cw {
-                            let cb = Int(bp[cRow + cx]) - 128
-                            let cr = Int(rp[cRow + cx]) - 128
-                            let dy = (104 * cb + 201 * cr + 512) >> 10
-                            let ncb = 128 + ((1014 * cb - 113 * cr + 512) >> 10)
-                            let ncr = 128 + ((-74 * cb + 1007 * cr + 512) >> 10)
-                            bp[cRow + cx] = UInt8(clamping: ncb)
-                            rp[cRow + cx] = UInt8(clamping: ncr)
-
-                            let xOff = cx * 2
-                            yp[yRow0 + xOff]     = UInt8(clamping: Int(yp[yRow0 + xOff]) + dy)
-                            yp[yRow0 + xOff + 1] = UInt8(clamping: Int(yp[yRow0 + xOff + 1]) + dy)
-                            yp[yRow1 + xOff]     = UInt8(clamping: Int(yp[yRow1 + xOff]) + dy)
-                            yp[yRow1 + xOff + 1] = UInt8(clamping: Int(yp[yRow1 + xOff + 1]) + dy)
-                        }
-                    }
+                    pj_bt709_to_bt601_yuv420(
+                        yBuf.baseAddress, Int32(frame.paddedWidth),
+                        cbBuf.baseAddress, crBuf.baseAddress, Int32(frame.chromaWidth),
+                        Int32(x0), Int32(y0), Int32(w), Int32(h)
+                    )
                 }
             }
         }

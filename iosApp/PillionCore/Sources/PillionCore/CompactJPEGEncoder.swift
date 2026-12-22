@@ -141,6 +141,36 @@ public final class CompactJPEGEncoder {
         }
     }
 
+    /// One-shot full-sharpness encode for static scenes (e.g. stopped at a red light) using the
+    /// user's `maxQuality` ceiling WITHOUT perturbing adaptive motion `currentLumaScalePct`.
+    public func encodeSharpStatic(
+        _ frame: DownscaledFrame,
+        tier: ActiveCodecTier,
+        preset: StreamPreset,
+        maxQuality: Int
+    ) -> EncodedResult? {
+        let clampedQ = min(max(maxQuality, 10), 80)
+        switch tier {
+        case .compactTurbo:
+            let minScale = Self.qualityToMinScalePct(clampedQ)
+            let useMediumChroma = (preset == .sharpness)
+            guard let jpg = encodeCompactTurbo(frame, lumaScalePct: Int(minScale.rounded()), mediumChroma: useMediumChroma) else {
+                return nil
+            }
+            return EncodedResult(
+                data: jpg,
+                effectiveQuality: Self.scalePctToDisplayQuality(minScale),
+                encodeAttempts: 1
+            )
+        case .standardTurbo:
+            guard let jpg = encodeStandardTurbo(frame, quality: clampedQ) else { return nil }
+            return EncodedResult(data: jpg, effectiveQuality: clampedQ, encodeAttempts: 1)
+        case .appleImageIO:
+            guard let jpg = encodeAppleImageIO(frame, quality: Double(clampedQ) / 100.0) else { return nil }
+            return EncodedResult(data: jpg, effectiveQuality: clampedQ, encodeAttempts: 1)
+        }
+    }
+
     /// Direct one-shot Compact Turbo encode (also used by benchmarks & unit tests).
     public func encodeCompactTurbo(_ frame: DownscaledFrame, lumaScalePct: Int, mediumChroma: Bool = false, optimize: Bool = true) -> Data? {
         let chroma = mediumChroma ? QuantTables.navChromaMedium : QuantTables.navChromaCoarse

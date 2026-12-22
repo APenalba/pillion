@@ -200,6 +200,26 @@ final class PillionCoreTests: XCTestCase {
             }
         }
         XCTAssertTrue(a.differs(from: b))
+
+        // Small 9px digit update (~600 SAD, below old 768 threshold) MUST now trigger dirty
+        let c = Frame420(width: 480, height: 240)
+        c.copy(from: a)
+        for r in 100..<109 {
+            for col in 200..<203 {
+                c.y[r * c.paddedWidth + col] = UInt8(clamping: Int(c.y[r * c.paddedWidth + col]) + 24)
+            }
+        }
+        XCTAssertTrue(a.differs(from: c), "Small 9px speed/distance digit update should trigger dirty")
+
+        // Equal-luma route traffic color change (chroma-only) MUST now trigger dirty
+        let d = Frame420(width: 480, height: 240)
+        d.copy(from: a)
+        for r in 20..<28 {
+            for col in 40..<48 {
+                d.cr[r * d.chromaWidth + col] = UInt8(clamping: Int(d.cr[r * d.chromaWidth + col]) + 20)
+            }
+        }
+        XCTAssertTrue(a.differs(from: d), "Chroma-only traffic color update should trigger dirty")
     }
 
     // MARK: - 4. StreamingController: ACK matching, wraparound, FIFO fallback, codec fallback, dash commands
@@ -473,6 +493,160 @@ final class PillionCoreTests: XCTestCase {
         // Reconnect succeeds -> re-arms for future drops.
         tracker.onHandshakeSucceeded()
         XCTAssertTrue(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false))
+    }
+
+    func testDisconnectAlertSuppressedOnKeyOffAfterDashPause() {
+        var tracker = DisconnectAlertTracker()
+        tracker.onHandshakeSucceeded()
+
+        // Normal MT-07 key-off: CCU sends STOP_CONTENT_UPDATE (svc 56) ~0.4-1.4s before BT disconnect.
+        tracker.onDashPaused(at: 100.0)
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false, now: 101.4, dashPaused: true))
+        XCTAssertFalse(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false, now: 101.4, dashPaused: false))
+
+        // If riding resumed and later BT actually drops mid-ride, alert MUST fire.
+        tracker.onDashResumed()
+        XCTAssertTrue(tracker.shouldNotifyOnDisconnect(alertEnabled: true, isIntentionalStop: false, now: 110.0, dashPaused: false))
+    }
+
+    // MARK: - 8. MT-07 Real-Ride Log Regression Tests (0.3.0-opt.3)
+
+    func testBudgetDoesNotInvertUnderPipelinedMT07Load() {
+        let ctrl = StreamingController(initialCodec: .auto, now: 0)
+        var t = 0.0
+        // Simulate 40 pipelined frames matching the real MT-07 log: ~6.5 KB/f, ~78 KB/s, 155ms 2-in-flight RTT.
+        let s1 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s1, wireBytes: 6_500, captureAt: t, enqueuedAt: t)
+        ctrl.onFrameStreamAccepted(seq: s1, acceptedAt: t + 0.002)
+        _ = ctrl.onImageAck(payload: [UInt8(s1 & 0xff), UInt8(s1 >> 8)], receivedAt: t + 0.075)
+        XCTAssertEqual(ctrl.ackMode, .sequenceBased)
+
+        t = 0.075
+        var prevSeq: UInt16? = nil
+        for i in 0..<40 {
+            let seq = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: seq, wireBytes: 6_500, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: seq, acceptedAt: t + 0.002)
+            if let old = prevSeq {
+                // ACK arrives ~155 ms after acceptance (2 frames in flight, 78 ms cadence -> ~83 KB/s).
+                _ = ctrl.onImageAck(payload: [UInt8(old & 0xff), UInt8(old >> 8)], receivedAt: t + 0.078)
+            }
+            prevSeq = seq
+            t += 0.078
+            if i == 39, let last = prevSeq {
+                _ = ctrl.onImageAck(payload: [UInt8(last & 0xff), UInt8(last >> 8)], receivedAt: t + 0.078)
+            }
+        }
+
+        // Under Performance @ 25 fps, budget MUST bind near ~3.4-4.2 KB (NOT ~11 KB pinned at Q45!).
+        let perfBudget = ctrl.targetByteBudget(preset: .performance, targetFps: 25)
+        XCTAssertLessThanOrEqual(perfBudget, 4_500, "Performance budget must bind under 2-in-flight MT-07 RTT (got \(perfBudget)B)")
+        XCTAssertGreaterThanOrEqual(perfBudget, StreamPreset.performance.minFrameBudget)
+
+        // Balanced and Sharpness budgets must step upward monotonically.
+        let balBudget = ctrl.targetByteBudget(preset: .balanced, targetFps: 20)
+        let sharpBudget = ctrl.targetByteBudget(preset: .sharpness, targetFps: 15)
+        XCTAssertGreaterThan(balBudget, perfBudget)
+        XCTAssertGreaterThan(sharpBudget, balBudget)
+    }
+
+    func testKeepAliveAndSniffWakeDoNotPoisonBandwidthOrWindow() {
+        let ctrl = StreamingController(initialCodec: .auto, now: 0)
+        var t = 0.0
+        // Warm up active riding at ~80 KB/s (6.4 KB every 80 ms, 150 ms RTT).
+        for i in 0..<20 {
+            let seq = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: seq, wireBytes: 6_400, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: seq, acceptedAt: t + 0.002)
+            _ = ctrl.onImageAck(payload: [UInt8(seq & 0xff), UInt8(seq >> 8)], receivedAt: t + 0.080)
+            t += 0.080
+            if i == 0 { XCTAssertEqual(ctrl.ackMode, .sequenceBased) }
+        }
+        let bpsBeforeIdle = ctrl.estimatedBps
+        XCTAssertGreaterThan(bpsBeforeIdle, 65_000)
+        XCTAssertEqual(ctrl.maxInFlight, 2)
+
+        // Simulate 60 seconds of static screen with 1 Hz keep-alives taking 450 ms each (BT Classic Sniff Mode).
+        for _ in 0..<60 {
+            t += 1.0
+            let seq = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: seq, wireBytes: 5_000, captureAt: t, enqueuedAt: t, isKeepAlive: true)
+            ctrl.onFrameStreamAccepted(seq: seq, acceptedAt: t + 0.002)
+            _ = ctrl.onImageAck(payload: [UInt8(seq & 0xff), UInt8(seq >> 8)], receivedAt: t + 0.450)
+        }
+        XCTAssertEqual(ctrl.estimatedBps, bpsBeforeIdle, accuracy: 1.0, "Keep-alives must never poison active estimatedBps")
+        XCTAssertEqual(ctrl.maxInFlight, 2, "Keep-alives must never collapse seq2 window")
+
+        // First fresh motion frame waking BT out of Sniff Mode (380 ms wake RTT) MUST also not poison estimates.
+        t += 0.50
+        let wakeSeq = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: wakeSeq, wireBytes: 5_500, captureAt: t, enqueuedAt: t, isKeepAlive: false)
+        ctrl.onFrameStreamAccepted(seq: wakeSeq, acceptedAt: t + 0.002)
+        _ = ctrl.onImageAck(payload: [UInt8(wakeSeq & 0xff), UInt8(wakeSeq >> 8)], receivedAt: t + 0.380)
+        XCTAssertEqual(ctrl.estimatedBps, bpsBeforeIdle, accuracy: 1.0, "Post-idle Sniff wake must not poison active estimatedBps")
+        XCTAssertEqual(ctrl.maxInFlight, 2)
+    }
+
+    func testWindowHysteresisSurvivesMT07JitterAndDropsOnlyOnSustainedCongestion() {
+        let ctrl = StreamingController(initialCodec: .auto, now: 0)
+        var t = 0.0
+        let s1 = ctrl.allocateSequence()
+        ctrl.onFrameEnqueued(seq: s1, wireBytes: 5_000, captureAt: t, enqueuedAt: t)
+        ctrl.onFrameStreamAccepted(seq: s1, acceptedAt: t)
+        _ = ctrl.onImageAck(payload: [UInt8(s1 & 0xff), UInt8(s1 >> 8)], receivedAt: t + 0.080)
+        t += 0.085
+        XCTAssertEqual(ctrl.maxInFlight, 2)
+
+        // Normal MT-07 2-in-flight RTT (155-230 ms) MUST NEVER collapse window to 1.
+        for lat in [0.16, 0.19, 0.21, 0.22, 0.18, 0.23, 0.17, 0.20] {
+            let s = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: s, wireBytes: 6_000, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: s, acceptedAt: t)
+            _ = ctrl.onImageAck(payload: [UInt8(s & 0xff), UInt8(s >> 8)], receivedAt: t + lat)
+            t += lat + 0.01
+            XCTAssertEqual(ctrl.maxInFlight, 2, "Normal MT-07 latency \(lat)s must not drop seq2 window")
+        }
+
+        // 6 consecutive active ACKs > 350 ms -> drops cleanly to 1.
+        for i in 0..<6 {
+            let s = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: s, wireBytes: 6_000, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: s, acceptedAt: t)
+            _ = ctrl.onImageAck(payload: [UInt8(s & 0xff), UInt8(s >> 8)], receivedAt: t + 0.40)
+            t += 0.41
+            if i < 5 { XCTAssertEqual(ctrl.maxInFlight, 2) }
+        }
+        XCTAssertEqual(ctrl.maxInFlight, 1, "Sustained >350ms congestion should back off to window=1")
+
+        // 4 consecutive healthy active ACKs < 240 ms -> recovers cleanly to 2.
+        for i in 0..<4 {
+            let s = ctrl.allocateSequence()
+            ctrl.onFrameEnqueued(seq: s, wireBytes: 5_000, captureAt: t, enqueuedAt: t)
+            ctrl.onFrameStreamAccepted(seq: s, acceptedAt: t)
+            _ = ctrl.onImageAck(payload: [UInt8(s & 0xff), UInt8(s >> 8)], receivedAt: t + 0.14)
+            t += 0.15
+            if i < 3 { XCTAssertEqual(ctrl.maxInFlight, 1) }
+        }
+        XCTAssertEqual(ctrl.maxInFlight, 2, "Recovered healthy link should restore window=2")
+    }
+
+    func testEncodeSharpStaticPreservesMotionScale() {
+        let encoder = CompactJPEGEncoder()
+        let mapFrame = makeMapLikeFrame420(width: 480, height: 240)
+        // Drive adaptive scale high (compressed motion) under Performance @ 3.4 KB budget.
+        for _ in 0..<5 {
+            _ = encoder.encodeToBudget(.yuv420(mapFrame), tier: .compactTurbo, preset: .performance, maxQuality: 45, targetBudgetBytes: 3_400)
+        }
+        let motionScaleBefore = encoder.currentLumaScalePct
+        XCTAssertGreaterThan(motionScaleBefore, CompactJPEGEncoder.qualityToMinScalePct(45) + 10.0)
+
+        let sharp = encoder.encodeSharpStatic(.yuv420(mapFrame), tier: .compactTurbo, preset: .performance, maxQuality: 45)
+        XCTAssertNotNil(sharp)
+        XCTAssertEqual(sharp?.effectiveQuality, 45)
+        XCTAssertEqual(encoder.currentLumaScalePct, motionScaleBefore, accuracy: 0.001, "Sharp static frame must not perturb motion scale")
+        if let jpg = sharp?.data {
+            XCTAssertEqual(JPEGAudit.validate(jpg, width: 480, height: 240), [])
+        }
     }
 
     func testLiveActivityPresentationMapping() {

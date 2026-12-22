@@ -58,6 +58,50 @@ int pj_encode_bgra(
 /** Free a buffer allocated by pj_encode_yuv420 or pj_encode_bgra. */
 void pj_free(uint8_t *buf);
 
+/** Fast C/NEON deinterleave of interleaved CbCr8 (NV12 chroma plane) into planar Cb and Cr. */
+void pj_deinterleave_cbcr(
+    const uint8_t *src,
+    int src_stride,
+    uint8_t *cb,
+    int cb_stride,
+    uint8_t *cr,
+    int cr_stride,
+    int width,
+    int height
+);
+
+/** Fast Q10 fixed-point BT.709 -> BT.601 full-range YCbCr 4:2:0 color matrix conversion on ROI. */
+void pj_bt709_to_bt601_yuv420(
+    uint8_t *y,
+    int y_stride,
+    uint8_t *cb,
+    uint8_t *cr,
+    int c_stride,
+    int x0,
+    int y0,
+    int w,
+    int h
+);
+
+/**
+ * Fast 16x16 luma + 8x8 chroma block SAD dirty-frame detector with early exit.
+ * Returns 1 if any block exceeds its threshold, 0 if frames match.
+ */
+int pj_frame420_differs(
+    const uint8_t *y1,
+    const uint8_t *y2,
+    int y_stride,
+    const uint8_t *cb1,
+    const uint8_t *cb2,
+    const uint8_t *cr1,
+    const uint8_t *cr2,
+    int c_stride,
+    int width,
+    int height,
+    int y_block_sad_thresh,
+    int c_block_sad_thresh
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -35,7 +35,7 @@ static void pj_apply_tables_and_flags(
     cinfo->X_density = 1;
     cinfo->Y_density = 1;
     cinfo->write_Adobe_marker = FALSE;
-    cinfo->dct_method = JDCT_ISLOW;
+    cinfo->dct_method = JDCT_IFAST;
     cinfo->optimize_coding = optimize ? TRUE : FALSE;
 
     /* Explicit 4:2:0 sampling and table assignment (Y=0, Cb/Cr=1). */

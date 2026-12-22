@@ -46,10 +46,10 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
     private var outPackets: [OutPacket] = []
     private var outHead = 0
     private var retryScheduled = false
-    private var writeScratch = [UInt8](repeating: 0, count: 4_096) // owned solely by ea-io thread
+    private var writeScratch = [UInt8](repeating: 0, count: 16_384) // owned solely by ea-io thread
 
     private let maxPumpBytesPerTick = 16_384     // keeps run loop responsive for inbound ACKs
-    private let writeChunkSize = 4_096           // aligns with iOS iAP2 ~3.8-4 KB stream buffer
+    private let writeChunkSize = 16_384          // stage whole 4-8 KB NaviLite frame in one write; partial returns handled safely
     var logger: ((String) -> Void)?
 
     func connect() throws {
@@ -193,9 +193,9 @@ final class EAConn: NSObject, StreamDelegate, DashConn {
         }
     }
 
-    /// Coalesces up to `writeChunkSize` (4 KB) across adjacent segments of the head packet into
-    /// `writeScratch` (merging the 19-byte NaviLite header with the first JPEG bytes into one full
-    /// iAP2 packet!) and writes to `OutputStream` without holding `outCond`.
+    /// Coalesces up to `writeChunkSize` (16 KB) across adjacent segments of the head packet into
+    /// `writeScratch` (merging the 19-byte NaviLite header + entire JPEG into a single write when
+    /// `EAOutputStream` accepts it, while advancing cleanly on partial writes) without holding `outCond`.
     @objc private func pumpOutput() {
         guard let out = output, !isClosed else { return }
         var pumped = 0

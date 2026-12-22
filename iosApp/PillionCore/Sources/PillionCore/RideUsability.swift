@@ -81,24 +81,44 @@ public enum NavAppOption: String, CaseIterable, Equatable, Sendable {
 }
 
 /// State machine ensuring at most one disconnect alert per link drop while riding,
-/// suppressing alerts on intentional user stop or before the bike was ever connected.
+/// suppressing alerts on intentional user stop, before the bike was ever connected, or during
+/// a clean bike key-off (Yamaha CCUs send `STOP_CONTENT_UPDATE` ~0.4-1.4s before BT disconnect).
 public struct DisconnectAlertTracker: Sendable {
     public private(set) var hasConnectedInSession = false
     public private(set) var alertSentForCurrentDrop = false
+    public private(set) var lastDashPauseAt: Double?
 
     public init() {}
 
     public mutating func onHandshakeSucceeded() {
         hasConnectedInSession = true
         alertSentForCurrentDrop = false
+        lastDashPauseAt = nil
+    }
+
+    public mutating func onDashPaused(at monotonicTime: Double) {
+        lastDashPauseAt = monotonicTime
+    }
+
+    public mutating func onDashResumed() {
+        lastDashPauseAt = nil
     }
 
     /// Returns true if a local disconnect notification should be delivered right now.
     public mutating func shouldNotifyOnDisconnect(
         alertEnabled: Bool,
-        isIntentionalStop: Bool
+        isIntentionalStop: Bool,
+        now: Double? = nil,
+        dashPaused: Bool = false,
+        recentPauseWindowSec: Double = 4.0
     ) -> Bool {
         guard alertEnabled, !isIntentionalStop, hasConnectedInSession, !alertSentForCurrentDrop else {
+            return false
+        }
+        if dashPaused {
+            return false
+        }
+        if let now = now, let pauseAt = lastDashPauseAt, (now - pauseAt) <= recentPauseWindowSec {
             return false
         }
         alertSentForCurrentDrop = true
@@ -108,6 +128,7 @@ public struct DisconnectAlertTracker: Sendable {
     public mutating func reset() {
         hasConnectedInSession = false
         alertSentForCurrentDrop = false
+        lastDashPauseAt = nil
     }
 }
 

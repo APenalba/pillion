@@ -10,20 +10,22 @@ public enum StreamPreset: String, Codable, CaseIterable, Sendable {
     case sharpness
 
     /// Minimum allowed JPEG budget (bytes) before throttling FPS instead of blurring text.
+    /// Tuned against real Yamaha MT-07 (2025) rate-distortion logs so road labels stay legible
+    /// while Performance trims busy 6.5-8.4 KB frames into the ~4.5-5.0 KB sweet spot.
     public var minFrameBudget: Int {
         switch self {
-        case .performance: return 2_400
-        case .balanced: return 3_600
-        case .sharpness: return 5_200
+        case .performance: return 3_400
+        case .balanced: return 4_400
+        case .sharpness: return 5_400
         }
     }
 
     /// Maximum luma quantization scale percentage (higher = smaller/softer, 100 = baseline flat table).
-    /// 220% ~ text-SSIM 0.79; 185% ~ text-SSIM 0.83; 135% ~ text-SSIM 0.89.
+    /// 190% ~ text-SSIM 0.83-0.86 (~4.7 KB dense map); 165% ~ 0.86-0.88; 135% ~ 0.89-0.92.
     public var maxLumaScalePct: Int {
         switch self {
-        case .performance: return 230
-        case .balanced: return 190
+        case .performance: return 190
+        case .balanced: return 165
         case .sharpness: return 135
         }
     }
@@ -31,8 +33,8 @@ public enum StreamPreset: String, Codable, CaseIterable, Sendable {
     /// Minimum IJG quality floor when running standard IJG / Apple ImageIO fallback.
     public var minStandardQuality: Int {
         switch self {
-        case .performance: return 20
-        case .balanced: return 28
+        case .performance: return 22
+        case .balanced: return 30
         case .sharpness: return 42
         }
     }
@@ -40,9 +42,9 @@ public enum StreamPreset: String, Codable, CaseIterable, Sendable {
     /// Link utilization target fraction (leaves headroom so iAP2 buffers stay shallow & low-latency).
     public var linkUtilization: Double {
         switch self {
-        case .performance: return 0.90
-        case .balanced: return 0.85
-        case .sharpness: return 0.82
+        case .performance: return 0.92
+        case .balanced: return 0.88
+        case .sharpness: return 0.85
         }
     }
 }

@@ -20,6 +20,8 @@ public final class StreamingController {
         public let enqueuedAt: Double
         public var acceptedAt: Double?
         public let codecTier: ActiveCodecTier
+        public let isKeepAlive: Bool
+        public let isPostIdle: Bool
 
         public init(
             seq: UInt16,
@@ -27,7 +29,9 @@ public final class StreamingController {
             captureAt: Double,
             enqueuedAt: Double,
             acceptedAt: Double? = nil,
-            codecTier: ActiveCodecTier
+            codecTier: ActiveCodecTier,
+            isKeepAlive: Bool = false,
+            isPostIdle: Bool = false
         ) {
             self.seq = seq
             self.wireBytes = wireBytes
@@ -35,6 +39,8 @@ public final class StreamingController {
             self.enqueuedAt = enqueuedAt
             self.acceptedAt = acceptedAt
             self.codecTier = codecTier
+            self.isKeepAlive = isKeepAlive
+            self.isPostIdle = isPostIdle
         }
     }
 
@@ -65,18 +71,24 @@ public final class StreamingController {
         inFlight.contains(where: { $0.acceptedAt == nil })
     }
 
-    /// EWMA estimated end-to-end delivery throughput in bytes/sec.
-    public private(set) var estimatedBps: Double = 55_000.0
-    /// EWMA stream-acceptance-to-ACK latency in seconds (approximates radio tail + dash JPEG decode).
-    public private(set) var estimatedAckLatencySec: Double = 0.055
-    /// Last encoded wire bytes for reachable-FPS budget calculation.
-    private var lastAckedWireBytes: Double = 5_500.0
+    /// EWMA estimated end-to-end active delivery throughput in bytes/sec (excludes keep-alives & Sniff wakes).
+    public private(set) var estimatedBps: Double = 65_000.0
+    /// EWMA active inter-ACK completion interval in seconds (true pipeline service time).
+    public private(set) var estimatedServiceSec: Double = 0.075
+    /// EWMA active stream-acceptance-to-ACK RTT in seconds (includes queueing when window == 2).
+    public private(set) var estimatedAckLatencySec: Double = 0.070
+    /// Active sequence-based window size (2 by default; drops to 1 only under sustained severe congestion).
+    private var sequenceWindow: Int = 2
+    private var highLatencyStreak: Int = 0
+    private var healthyLatencyStreak: Int = 0
     /// True monotonic time of last valid ACK (or session start / idle resume).
     public private(set) var lastAckAt: Double
     /// Monotonic time of last inbound NaviLite frame of ANY service type from the bike.
     public private(set) var lastInboundAt: Double
-    /// Monotonic time of previous ACK completion (for inter-ACK service time measurement).
+    /// Monotonic time of previous ACK completion (for inter-ACK service interval measurement).
     private var prevAckAt: Double = 0
+    /// Monotonic time of previous NON-keep-alive ACK (detects BT Classic Sniff Mode idle gaps).
+    private var lastActiveAckAt: Double = 0
     /// Consecutive ACK timeouts since last successful ACK.
     public private(set) var consecutiveTimeouts: Int = 0
     /// Consecutive timeouts on accepted frames while trying to confirm the current codec tier.
@@ -116,13 +128,13 @@ public final class StreamingController {
 
     /// Maximum frames allowed un-ACKed simultaneously.
     /// - Probing / short-ACK FIFO CCUs: strictly 1 (unambiguous!).
-    /// - Confirmed sequence-bearing ACKs: 2 when latency is healthy (overlaps ~45-55 ms CCU decode
-    ///   with Bluetooth transmit); drops back to 1 if acceptance-to-ACK latency exceeds 180 ms to
-    ///   avoid extra visual lag on heavily choked links.
+    /// - Confirmed sequence-bearing ACKs: 2 by default (needed to keep BT + CCU pipelined at ~150 ms
+    ///   2-in-flight RTT on Yamaha MT-07); drops to 1 with hysteresis ONLY after sustained severe
+    ///   congestion (6 consecutive active ACKs > 350 ms) and recovers after 4 active ACKs < 240 ms.
     public var maxInFlight: Int {
         switch ackMode {
         case .sequenceBased:
-            return estimatedAckLatencySec > 0.18 ? 1 : 2
+            return sequenceWindow
         case .probing, .fifoSingleFlight:
             return 1
         }
@@ -137,12 +149,12 @@ public final class StreamingController {
     }
 
     /// Target JPEG payload byte budget for the next frame given user's preset & target FPS.
-    /// Caps effective FPS at the dash's observed decode+link ceiling so we don't needlessly degrade
-    /// sharpness chasing an unreachable slider value (e.g. 30 fps on a 50 ms decoder).
+    /// Caps effective FPS only at the dash's physical hardware decode ceiling (~22 fps), NEVER at
+    /// `1 / estimatedAckLatencySec` (whose 2-in-flight pipelined RTT of ~150 ms previously inverted
+    /// rate control — pinning quality at Q45/7 KB while riding and crushing to Q10 when stopped!).
     public func targetByteBudget(preset: StreamPreset, targetFps: Int) -> Int {
         let sliderFps = Double(max(1, min(targetFps, 30)))
-        let decodeCeilingFps = 1.0 / max(0.032, estimatedAckLatencySec)
-        let effFps = min(sliderFps, decodeCeilingFps)
+        let effFps = min(sliderFps, 22.0)
         let rawBudget = Int((estimatedBps * preset.linkUtilization) / effFps) - 19
         return max(preset.minFrameBudget, min(rawBudget, 28_000))
     }
@@ -160,17 +172,35 @@ public final class StreamingController {
     }
 
     /// Record a frame handed off to the transport's send queue.
-    public func onFrameEnqueued(seq: UInt16, wireBytes: Int, captureAt: Double, enqueuedAt: Double) {
+    /// - `isKeepAlive`: true for cached static-screen keep-alives / idle sharpen frames so BT Classic
+    ///   Sniff Mode wake latency (300-530 ms) never poisons active bandwidth/window estimates.
+    public func onFrameEnqueued(
+        seq: UInt16,
+        wireBytes: Int,
+        captureAt: Double,
+        enqueuedAt: Double,
+        isKeepAlive: Bool = false
+    ) {
         if inFlight.isEmpty && (enqueuedAt - lastAckAt) > 2.0 {
             lastAckAt = enqueuedAt
         }
+        let idleGap = (lastActiveAckAt > 0) ? (enqueuedAt - lastActiveAckAt) : 0.0
+        if !isKeepAlive && inFlight.isEmpty && idleGap > 5.0 {
+            // After an extended idle stretch, start the next motion burst pipelined (window = 2).
+            sequenceWindow = 2
+            highLatencyStreak = 0
+            healthyLatencyStreak = 0
+        }
+        let postIdle = isKeepAlive || (inFlight.isEmpty && lastActiveAckAt > 0 && idleGap > 0.35)
         inFlight.append(InFlightFrame(
             seq: seq,
             wireBytes: wireBytes,
             captureAt: captureAt,
             enqueuedAt: enqueuedAt,
             acceptedAt: nil,
-            codecTier: activeCodecTier
+            codecTier: activeCodecTier,
+            isKeepAlive: isKeepAlive,
+            isPostIdle: postIdle
         ))
     }
 
@@ -231,26 +261,35 @@ public final class StreamingController {
         consecutiveTimeouts = 0
         unconfirmedTimeouts = 0
         lastAckAt = receivedAt
-        lastAckedWireBytes = Double(frame.wireBytes)
+        if !frame.isKeepAlive {
+            lastActiveAckAt = receivedAt
+        }
 
         // True active service interval: excludes idle gaps before enqueuedAt AND overlap billed to prevAck.
         let startRef = max(frame.enqueuedAt, prevAckAt)
         let service = receivedAt - startRef
         prevAckAt = receivedAt
 
+        let isActiveSample = !frame.isKeepAlive && !frame.isPostIdle
         var instService: Double? = nil
         if service >= 0.004 && service <= 2.5 {
             instService = service
-            let instBps = Double(frame.wireBytes) / service
-            let clampedBps = min(max(instBps, 12_000.0), 400_000.0)
-            let alpha = (clampedBps < estimatedBps) ? 0.28 : 0.18
-            estimatedBps = (1.0 - alpha) * estimatedBps + alpha * clampedBps
+            if isActiveSample {
+                estimatedServiceSec = 0.80 * estimatedServiceSec + 0.20 * service
+                let instBps = Double(frame.wireBytes) / service
+                let clampedBps = min(max(instBps, 12_000.0), 400_000.0)
+                let alpha = (clampedBps < estimatedBps) ? 0.24 : 0.20
+                estimatedBps = (1.0 - alpha) * estimatedBps + alpha * clampedBps
+            }
         }
 
         let accMs: Double?
         if let acceptedAt = frame.acceptedAt {
             let lat = max(0, receivedAt - acceptedAt)
-            estimatedAckLatencySec = 0.8 * estimatedAckLatencySec + 0.2 * min(lat, 1.0)
+            if isActiveSample {
+                estimatedAckLatencySec = 0.8 * estimatedAckLatencySec + 0.2 * min(lat, 1.0)
+                updateSequenceWindow(activeAckLatencySec: lat)
+            }
             accMs = lat * 1000.0
         } else {
             accMs = nil
@@ -264,6 +303,27 @@ public final class StreamingController {
             acceptanceToAckMs: accMs,
             endToEndMs: e2eMs
         )
+    }
+
+    private func updateSequenceWindow(activeAckLatencySec lat: Double) {
+        if lat > 0.35 {
+            highLatencyStreak += 1
+            healthyLatencyStreak = 0
+            if sequenceWindow == 2 && highLatencyStreak >= 6 {
+                sequenceWindow = 1
+                highLatencyStreak = 0
+            }
+        } else if lat < 0.24 {
+            healthyLatencyStreak += 1
+            highLatencyStreak = 0
+            if sequenceWindow == 1 && healthyLatencyStreak >= 4 {
+                sequenceWindow = 2
+                healthyLatencyStreak = 0
+            }
+        } else {
+            highLatencyStreak = 0
+            healthyLatencyStreak = 0
+        }
     }
 
     /// Handle dash-to-phone content control commands (services 55 / 56).

@@ -31,7 +31,7 @@ struct PillionLiveActivityWidget: Widget {
                             .font(.subheadline)
                             .foregroundColor(.white.opacity(0.7))
                     }
-                    Text(subtitle(for: context.state))
+                    Text(subtitle(for: context.state, isStale: context.isStale))
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.8))
                 }
@@ -39,10 +39,10 @@ struct PillionLiveActivityWidget: Widget {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 0) {
-                    Text(fpsDisplay(for: context.state))
+                    Text(fpsDisplay(for: context.state, isStale: context.isStale))
                         .font(.system(size: 24, weight: .bold, design: .monospaced))
                         .foregroundColor(statusColor(for: context.state))
-                    if context.state.phase == "streaming" {
+                    if context.state.phase == "streaming" && !context.isStale {
                         Text("FPS")
                             .font(.caption2.bold())
                             .foregroundColor(.white.opacity(0.65))
@@ -72,10 +72,10 @@ struct PillionLiveActivityWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     VStack(alignment: .trailing, spacing: 0) {
-                        Text(fpsDisplay(for: context.state))
+                        Text(fpsDisplay(for: context.state, isStale: context.isStale))
                             .font(.system(size: 22, weight: .bold, design: .monospaced))
                             .foregroundColor(statusColor(for: context.state))
-                        if context.state.phase == "streaming" {
+                        if context.state.phase == "streaming" && !context.isStale {
                             Text("fps")
                                 .font(.caption2)
                                 .foregroundColor(.white.opacity(0.7))
@@ -85,7 +85,7 @@ struct PillionLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack {
                         Label(
-                            context.state.statusText,
+                            context.isStale && context.state.phase == "streaming" ? "En ruta · abre Pillion" : context.state.statusText,
                             systemImage: statusIcon(for: context.state)
                         )
                         .font(.caption.weight(.semibold))
@@ -93,7 +93,7 @@ struct PillionLiveActivityWidget: Widget {
 
                         Spacer()
 
-                        if context.state.phase == "streaming", context.state.kbPerFrame > 0 {
+                        if context.state.phase == "streaming" && !context.isStale && context.state.kbPerFrame > 0 {
                             Text("\(context.state.kbPerFrame) KB/f · \(context.state.codec)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(.white.opacity(0.75))
@@ -106,7 +106,7 @@ struct PillionLiveActivityWidget: Widget {
                     .foregroundColor(statusColor(for: context.state))
                     .font(.caption.bold())
             } compactTrailing: {
-                Text(compactTrailingText(for: context.state))
+                Text(compactTrailingText(for: context.state, isStale: context.isStale))
                     .font(.caption.monospacedDigit().bold())
                     .foregroundColor(statusColor(for: context.state))
             } minimal: {
@@ -135,16 +135,16 @@ struct PillionLiveActivityWidget: Widget {
         }
     }
 
-    private func fpsDisplay(for state: PillionLiveActivityAttributes.ContentState) -> String {
+    private func fpsDisplay(for state: PillionLiveActivityAttributes.ContentState, isStale: Bool) -> String {
         if state.phase == "streaming" {
-            return String(format: "%.1f", state.fps)
+            return isStale ? "ACTIVO" : String(format: "%.1f", state.fps)
         }
         return state.connected ? "PAUSA" : "OFF"
     }
 
-    private func compactTrailingText(for state: PillionLiveActivityAttributes.ContentState) -> String {
+    private func compactTrailingText(for state: PillionLiveActivityAttributes.ContentState, isStale: Bool) -> String {
         if state.phase == "streaming" {
-            return "\(Int(state.fps.rounded())) fps"
+            return isStale ? "ON" : "\(Int(state.fps.rounded())) fps"
         }
         if state.phase == "reconnecting" || state.phase == "connecting" || state.phase == "waiting" {
             return "…"
@@ -152,9 +152,14 @@ struct PillionLiveActivityWidget: Widget {
         return "OFF"
     }
 
-    private func subtitle(for state: PillionLiveActivityAttributes.ContentState) -> String {
-        if state.phase == "streaming", state.kbPerFrame > 0 {
-            return "\(state.statusText) · \(state.kbPerFrame) KB/f · \(state.codec)"
+    private func subtitle(for state: PillionLiveActivityAttributes.ContentState, isStale: Bool) -> String {
+        if state.phase == "streaming" {
+            if isStale {
+                return "Emitiendo en segundo plano · abre Pillion para ver FPS"
+            }
+            if state.kbPerFrame > 0 {
+                return "\(state.statusText) · \(state.kbPerFrame) KB/f · \(state.codec)"
+            }
         }
         return state.statusText
     }

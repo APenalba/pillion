@@ -23,6 +23,7 @@ let package = Package(
             cSettings: [
                 .headerSearchPath("."),
                 .define("NDEBUG", .when(configuration: .release)),
+                .unsafeFlags(["-O3"], .when(configuration: .release)),
             ]
         ),
         .target(

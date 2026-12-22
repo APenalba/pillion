@@ -1,4 +1,5 @@
 import Foundation
+import CJPEGTurbo
 
 /// Reusable planar YCbCr 4:2:0 frame buffer sized to the dash panel (480x240 or 480x234),
 /// padded vertically to a multiple of 16 rows for zero-copy `libjpeg` raw-data encoding.
@@ -96,35 +97,33 @@ public final class Frame420 {
         }
     }
 
-    /// Fast 16x16 block Sum-of-Absolute-Differences dirty-frame check on the Y plane.
-    /// Returns true as soon as any 16x16 block exceeds `blockSADThreshold` (default ~3 luma levels/px),
-    /// allowing static or micro-shimmer frames to skip JPEG encoding and Bluetooth transmission.
-    public func differs(from previous: Frame420, blockSADThreshold: Int = 16 * 16 * 3) -> Bool {
+    /// Fast C/NEON 16x16 luma + 8x8 chroma block Sum-of-Absolute-Differences dirty-frame check.
+    /// Returns true as soon as any luma block exceeds `blockSADThreshold` (default 512 = 2.0/px,
+    /// catching small 9px speed/distance digits) or any chroma block exceeds `chromaBlockSADThreshold`
+    /// (default 192 = 3.0/px, catching equal-luma route traffic color updates).
+    public func differs(
+        from previous: Frame420,
+        blockSADThreshold: Int = 16 * 16 * 2,
+        chromaBlockSADThreshold: Int = 8 * 8 * 3
+    ) -> Bool {
         guard previous.width == width && previous.height == height else { return true }
-        return y.withUnsafeBufferPointer { cur in
-            previous.y.withUnsafeBufferPointer { prev in
-                guard let a = cur.baseAddress, let b = prev.baseAddress else { return true }
-                let stride = paddedWidth
-                let blocksY = (height + 15) / 16
-                let blocksX = (width + 15) / 16
-                for by in 0..<blocksY {
-                    let rowBase = by * 16
-                    let rEnd = min(height, rowBase + 16)
-                    for bx in 0..<blocksX {
-                        let colBase = bx * 16
-                        let cEnd = min(width, colBase + 16)
-                        var sad = 0
-                        for r in rowBase..<rEnd {
-                            let off = r * stride
-                            for c in colBase..<cEnd {
-                                let d = Int(a[off + c]) - Int(b[off + c])
-                                sad += d < 0 ? -d : d
+        return y.withUnsafeBufferPointer { curY in
+            previous.y.withUnsafeBufferPointer { prevY in
+                cb.withUnsafeBufferPointer { curCb in
+                    previous.cb.withUnsafeBufferPointer { prevCb in
+                        cr.withUnsafeBufferPointer { curCr in
+                            previous.cr.withUnsafeBufferPointer { prevCr in
+                                pj_frame420_differs(
+                                    curY.baseAddress, prevY.baseAddress, Int32(paddedWidth),
+                                    curCb.baseAddress, prevCb.baseAddress,
+                                    curCr.baseAddress, prevCr.baseAddress, Int32(chromaWidth),
+                                    Int32(width), Int32(height),
+                                    Int32(blockSADThreshold), Int32(chromaBlockSADThreshold)
+                                ) != 0
                             }
                         }
-                        if sad >= blockSADThreshold { return true }
                     }
                 }
-                return false
             }
         }
     }
